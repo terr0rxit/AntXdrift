@@ -1,5 +1,5 @@
--- AntX v2.5 | Drift Controller (Delta)
--- Gravidade individual (apenas no carro/personagem) + Volante Y perfeito.
+-- AntX v3.1 | Drift Controller (Delta)
+-- Texto em U corrigido e marcador customizável.
 
 local Players          = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -47,12 +47,7 @@ local hudState = {
 
 local uiState = { scale = 0.75, menuLocked = false }
 local savedTP = nil
-
 local hiddenGameGuis = {}
-
--- Variáveis para a nova Gravidade Individual
-local customGravity = 196.2
-local gravityForces = {} -- Guarda as BodyForces criadas
 
 -- ====================== UTIL ======================
 local function uiCorner(parent, r)
@@ -429,7 +424,6 @@ local function createTab(name)
 end
 
 local pageCarro    = createTab("Carro")
-local pageFisica   = createTab("Física")
 local pageHud      = createTab("HUD")
 local pageTele     = createTab("Teleporte")
 local pagePainel   = createTab("Painel")
@@ -487,7 +481,8 @@ local function makeButton(parent, text, order, callback)
 	return btn
 end
 
-local function makeSliderWithInput(parent, label, minV, maxV, default, order, decimals)
+-- Slider com Input em tempo real
+local function makeSliderWithInput(parent, label, minV, maxV, default, order, decimals, onChanged)
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, 0, 0, 50)
 	row.BackgroundTransparency = 1
@@ -552,6 +547,7 @@ local function makeSliderWithInput(parent, label, minV, maxV, default, order, de
 		value = v
 		setVisual(v)
 		if not skipBox then box.Text = fmt(v) end
+		if onChanged then onChanged(v) end
 	end
 	setValue(default, false)
 	local function fromX(x)
@@ -631,124 +627,10 @@ makeButton(secSteer, "Aplicar Direção", 4, function()
 	print("[AntX] Direção configurada")
 end)
 
--- ====================== ABA FÍSICA (NOVA GRAVIDADE) ======================
-local secGrav = createSection(pageFisica, "Gravidade Individual", 1)
-local gravStatus = Instance.new("TextLabel")
-gravStatus.BackgroundTransparency = 1
-gravStatus.Size = UDim2.new(1, 0, 0, 16)
-gravStatus.Text = "Gravidade atual: " .. tostring(workspace.Gravity)
-gravStatus.Font = Enum.Font.Gotham
-gravStatus.TextSize = 10
-gravStatus.TextColor3 = C.dim
-gravStatus.TextXAlignment = Enum.TextXAlignment.Left
-gravStatus.LayoutOrder = 1
-gravStatus.Parent = secGrav
-
-local gravCtrl = makeSliderWithInput(secGrav, "Força (Gravidade)", 0, 500, 196.2, 2, 1)
-
--- Função para aplicar a gravidade apenas no carro e no jogador
-local function applyCustomGravity(value)
-	customGravity = value
-	gravStatus.Text = "Gravidade individual: " .. tostring(customGravity)
-	
-	-- Limpa forças antigas
-	for _, force in pairs(gravityForces) do
-		if force and force.Parent then force:Destroy() end
-	end
-	gravityForces = {}
-
-	-- Função interna para aplicar em um modelo ou personagem
-	local function forceEntity(ent)
-		if not ent then return end
-		-- Encontra a peça principal para aplicar a força
-		local rootPart = ent:FindFirstChild("HumanoidRootPart") 
-			or ent.PrimaryPart 
-			or ent:FindFirstChildWhichIsA("BasePart", true)
-		
-		if rootPart then
-			-- Se já existe uma força, atualiza
-			local force = rootPart:FindFirstChild("AntX_Gravity")
-			if not force then
-				force = Instance.new("BodyForce")
-				force.Name = "AntX_Gravity"
-				force.Parent = rootPart
-				table.insert(gravityForces, force)
-			end
-			-- A força é Massa * Gravidade para simular exatamente o peso real
-			-- Multiplicado por 1 para converter para a escala do Roblox
-			local mass = rootPart.AssemblyMass
-			if mass == 0 then mass = 1 end
-			
-			-- A direção é para baixo
-			force.Force = Vector3.new(0, -mass * customGravity, 0)
-		end
-	end
-
-	-- Aplica no jogador atual (se estiver fora do carro)
-	if player.Character then
-		forceEntity(player.Character)
-	end
-
-	-- Aplica no carro atual (se estiver dentro)
-	if currentCar then
-		forceEntity(currentCar)
-	end
-end
-
-makeButton(secGrav, "Aplicar Gravidade Individual", 3, function()
-	applyCustomGravity(gravCtrl.get())
-	print("[AntX] Gravidade individual aplicada: " .. tostring(customGravity))
-end)
-
-makeButton(secGrav, "Resetar Gravidade", 4, function()
-	gravCtrl.set(196.2)
-	applyCustomGravity(196.2)
-end)
-
--- Loop para garantir que a força se mantenha no carro e jogador
-task.spawn(function()
-	while true do
-		task.wait(1)
-		if #gravityForces > 0 or customGravity ~= 196.2 then
-			-- Reaplica caso o jogador entre/saia do carro
-			if player.Character then
-				local root = player.Character:FindFirstChild("HumanoidRootPart")
-				if root then
-					local f = root:FindFirstChild("AntX_Gravity")
-					if not f then
-						local force = Instance.new("BodyForce")
-						force.Name = "AntX_Gravity"
-						force.Parent = root
-						table.insert(gravityForces, force)
-						f = force
-					end
-					local mass = root.AssemblyMass
-					if mass > 0 then f.Force = Vector3.new(0, -mass * customGravity, 0) end
-				end
-			end
-			if currentCar then
-				local root = currentCar.PrimaryPart or currentCar:FindFirstChildWhichIsA("BasePart", true)
-				if root then
-					local f = root:FindFirstChild("AntX_Gravity")
-					if not f then
-						local force = Instance.new("BodyForce")
-						force.Name = "AntX_Gravity"
-						force.Parent = root
-						table.insert(gravityForces, force)
-						f = force
-					end
-					local mass = root.AssemblyMass
-					if mass > 0 then f.Force = Vector3.new(0, -mass * customGravity, 0) end
-				end
-			end
-		end
-	end
-end)
-
 -- ====================== HUD BUILDERS ======================
 local wheelFrame, acelBtn, reBtn, teleBtn
 local wheelOuter, wheelRotation, maxWheelRotation = nil, 0, 120
-local wheelOuterStroke
+local wheelOuterStroke, topMarkerFrame, topMarkerStroke
 
 local function updateWheelVisual()
 	if wheelOuter then wheelOuter.Rotation = wheelRotation end
@@ -777,7 +659,7 @@ local function applyHudSettings()
 	applyBtn(teleBtn, hudState.tele)
 end
 
--- ====================== VOLANTE (DESIGN CORRIGIDO) ======================
+-- ====================== VOLANTE (DESIGN LIMPO + TEXTO EM U) ======================
 wheelFrame = Instance.new("Frame")
 wheelFrame.Name = "SteeringWheel"
 wheelFrame.Size = UDim2.new(0, hudState.volante.size, 0, hudState.volante.size)
@@ -807,26 +689,7 @@ wheelInnerRing.Parent = wheelOuter
 uiCorner(wheelInnerRing, 999)
 uiStroke(wheelInnerRing, Color3.fromRGB(65, 65, 65), 1)
 
--- ==== RAIOS PERFEITOS (UM PRA CADA LADO EM Y) ====
-local spokeContainer = Instance.new("Frame")
-spokeContainer.Size = UDim2.new(1, 0, 1, 0)
-spokeContainer.BackgroundTransparency = 1
-spokeContainer.Parent = wheelOuter
-
--- Ajuste do Tamanho: 0.35 do tamanho total do volante.
--- Ajuste da Posição: Centralizado no centro exato do volante.
-for i, rot in ipairs({0, 120, 240}) do
-	local spoke = Instance.new("Frame")
-	spoke.Size = UDim2.new(0, 8, 0.35, 0) 
-	spoke.Position = UDim2.new(0.5, -4, 0.5, 0) -- Base fixada no centro do volante
-	spoke.AnchorPoint = Vector2.new(0.5, 0) -- Puxa a peça para cima da base
-	spoke.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
-	spoke.BorderSizePixel = 0
-	spoke.Rotation = rot
-	spoke.Parent = spokeContainer
-	uiCorner(spoke, 4)
-end
-
+-- Centro neutro
 local wheelCenter = Instance.new("Frame")
 wheelCenter.Size = UDim2.new(0.34, 0, 0.34, 0)
 wheelCenter.Position = UDim2.new(0.33, 0, 0.33, 0)
@@ -836,14 +699,44 @@ wheelCenter.Parent = wheelOuter
 uiCorner(wheelCenter, 999)
 uiStroke(wheelCenter, Color3.fromRGB(85, 85, 85), 2)
 
-local topMarker = Instance.new("Frame")
-topMarker.Size = UDim2.new(0, 12, 0, 16)
-topMarker.Position = UDim2.new(0.5, -6, 0, -4)
-topMarker.BackgroundColor3 = Color3.fromRGB(0, 200, 90)
-topMarker.BorderSizePixel = 0
-topMarker.ZIndex = 5
-topMarker.Parent = wheelOuter
-uiCorner(topMarker, 6)
+-- Texto "AntX" curvado em U (V invertido / smile)
+local textContainer = Instance.new("Frame")
+textContainer.Size = UDim2.new(0.6, 0, 0.2, 0)
+textContainer.Position = UDim2.new(0.2, 0, 0.72, 0) -- Descido um pouco
+textContainer.BackgroundTransparency = 1
+textContainer.Parent = wheelOuter
+
+local textLetters = {
+	{letter="A", angle=-20, offsetX=-18}, -- Inverti o ângulo para formar o U
+	{letter="n", angle=-8,  offsetX=-6},
+	{letter="t", angle=0,   offsetX=2},
+	{letter="X", angle=8,   offsetX=12},
+}
+
+for i, data in ipairs(textLetters) do
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0, 20, 0, 20)
+	lbl.Position = UDim2.new(0.5, data.offsetX, 0.5, -10)
+	lbl.AnchorPoint = Vector2.new(0.5, 0.5)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = data.letter
+	lbl.Font = Enum.Font.GothamBlack
+	lbl.TextSize = 14
+	lbl.TextColor3 = Color3.fromRGB(120, 120, 120)
+	lbl.Rotation = data.angle
+	lbl.Parent = textContainer
+end
+
+-- Marcador superior (agora customizável)
+topMarkerFrame = Instance.new("Frame")
+topMarkerFrame.Size = UDim2.new(0, 12, 0, 16)
+topMarkerFrame.Position = UDim2.new(0.5, -6, 0, -4)
+topMarkerFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0) -- Miolo preto
+topMarkerFrame.BorderSizePixel = 0
+topMarkerFrame.ZIndex = 5
+topMarkerFrame.Parent = wheelOuter
+uiCorner(topMarkerFrame, 6)
+topMarkerStroke = uiStroke(topMarkerFrame, Color3.fromRGB(90, 90, 90), 2) -- Borda inicial cinza
 
 local function getAngleFromCenter(inputPos)
 	local absPos = wheelFrame.AbsolutePosition
@@ -917,6 +810,70 @@ local wheelEndConn = UserInputService.InputEnded:Connect(function(input)
 end)
 table.insert(connections, wheelEndConn)
 
+-- Controles de HUD em tempo real
+local function buildHudControls(parentSec, labelTitle, state, order)
+	local sec = createSection(parentSec, labelTitle, order)
+	local posX = makeSliderWithInput(sec, "Posição X (0-1)", 0, 1, state.pos.X.Scale, 1, 2, function(v)
+		if not state.locked then
+			state.pos = UDim2.new(v, 0, state.pos.Y.Scale, 0)
+			applyHudSettings()
+		end
+	end)
+	local posY = makeSliderWithInput(sec, "Posição Y (0-1)", 0, 1, state.pos.Y.Scale, 2, 2, function(v)
+		if not state.locked then
+			state.pos = UDim2.new(state.pos.X.Scale, 0, v, 0)
+			applyHudSettings()
+		end
+	end)
+	local sizeC = makeSliderWithInput(sec, "Tamanho", 40, 260, state.size, 3, 0, function(v)
+		state.size = v
+		applyHudSettings()
+	end)
+	local transC = makeSliderWithInput(sec, "Transparência", 0, 1, state.trans, 4, 2, function(v)
+		state.trans = v
+		applyHudSettings()
+	end)
+	return sec
+end
+
+local secHudGeral = createSection(pageHud, "Geral", 1)
+local hudInfo = Instance.new("TextLabel")
+hudInfo.BackgroundTransparency = 1
+hudInfo.Size = UDim2.new(1, 0, 0, 52)
+hudInfo.Text = "Ajuste em tempo real (se (solto)). Se (fixado), o HUD trava para não se mover."
+hudInfo.Font = Enum.Font.Gotham
+hudInfo.TextSize = 11
+hudInfo.TextColor3 = C.dim
+hudInfo.TextWrapped = true
+hudInfo.TextXAlignment = Enum.TextXAlignment.Left
+hudInfo.TextYAlignment = Enum.TextYAlignment.Top
+hudInfo.LayoutOrder = 1
+hudInfo.Parent = secHudGeral
+makeButton(secHudGeral, "Resetar Posições Padrão", 2, function()
+	hudState.volante.pos = UDim2.new(0.5, 0, 1, -210)
+	hudState.acel.pos    = UDim2.new(0.5, 150, 1, -80)
+	hudState.re.pos      = UDim2.new(0.5, -150, 1, -80)
+	hudState.tele.pos    = UDim2.new(1, -110, 0.5, -30)
+	applyHudSettings()
+end)
+
+local secLocks = createSection(pageHud, "Travar Elementos", 2)
+local function makeLockRow(label, state, order)
+	local btn = makeButton(secLocks, label .. ": " .. (state.locked and "(fixado)" or "(solto)"), order, function()
+		state.locked = not state.locked
+		btn.Text = label .. ": " .. (state.locked and "(fixado)" or "(solto)")
+	end)
+end
+makeLockRow("Volante", hudState.volante, 1)
+makeLockRow("Acelerador", hudState.acel, 2)
+makeLockRow("Ré", hudState.re, 3)
+makeLockRow("Teleporte", hudState.tele, 4)
+
+buildHudControls(pageHud, "Volante", hudState.volante, 3)
+buildHudControls(pageHud, "Acelerador (^)", hudState.acel, 4)
+buildHudControls(pageHud, "Ré (v)", hudState.re, 5)
+buildHudControls(pageHud, "Botão Teleporte (TP)", hudState.tele, 6)
+
 -- ====================== BOTÕES ======================
 local function makeActionBtn(name, text, state, onPress, onRelease)
 	local btn = Instance.new("TextButton")
@@ -988,60 +945,6 @@ teleBtn = makeActionBtn("Teleporte", "TP", hudState.tele, function()
 	teleBtn.Text = ok and "✓" or "!"
 	task.delay(1, function() teleBtn.Text = "TP" end)
 end, nil)
-
--- ====================== ABA HUD ======================
-local secHudGeral = createSection(pageHud, "Geral", 1)
-local hudInfo = Instance.new("TextLabel")
-hudInfo.BackgroundTransparency = 1
-hudInfo.Size = UDim2.new(1, 0, 0, 52)
-hudInfo.Text = "Volante: borda = girar, centro = arrastar (se solto).\n(solto) = arrasta e usa. (fixado) = não arrasta, mas funciona."
-hudInfo.Font = Enum.Font.Gotham
-hudInfo.TextSize = 11
-hudInfo.TextColor3 = C.dim
-hudInfo.TextWrapped = true
-hudInfo.TextXAlignment = Enum.TextXAlignment.Left
-hudInfo.TextYAlignment = Enum.TextYAlignment.Top
-hudInfo.LayoutOrder = 1
-hudInfo.Parent = secHudGeral
-makeButton(secHudGeral, "Resetar Posições Padrão", 2, function()
-	hudState.volante.pos = UDim2.new(0.5, 0, 1, -210)
-	hudState.acel.pos    = UDim2.new(0.5, 150, 1, -80)
-	hudState.re.pos      = UDim2.new(0.5, -150, 1, -80)
-	hudState.tele.pos    = UDim2.new(1, -110, 0.5, -30)
-	applyHudSettings()
-end)
-
-local secLocks = createSection(pageHud, "Travar Elementos", 2)
-local function makeLockRow(label, state, order)
-	local btn = makeButton(secLocks, label .. ": " .. (state.locked and "(fixado)" or "(solto)"), order, function()
-		state.locked = not state.locked
-		btn.Text = label .. ": " .. (state.locked and "(fixado)" or "(solto)")
-	end)
-end
-makeLockRow("Volante", hudState.volante, 1)
-makeLockRow("Acelerador", hudState.acel, 2)
-makeLockRow("Ré", hudState.re, 3)
-makeLockRow("Teleporte", hudState.tele, 4)
-
-local function buildHudControls(parentSec, labelTitle, state, order)
-	local sec = createSection(parentSec, labelTitle, order)
-	local posX = makeSliderWithInput(sec, "Posição X (0-1)", 0, 1, state.pos.X.Scale, 1, 2)
-	local posY = makeSliderWithInput(sec, "Posição Y (0-1)", 0, 1, state.pos.Y.Scale, 2, 2)
-	local sizeC = makeSliderWithInput(sec, "Tamanho", 40, 260, state.size, 3, 0)
-	local transC = makeSliderWithInput(sec, "Transparência", 0, 1, state.trans, 4, 2)
-	makeButton(sec, "Aplicar Alterações", 5, function()
-		state.pos = UDim2.new(posX.get(), 0, posY.get(), 0)
-		state.size = sizeC.get()
-		state.trans = transC.get()
-		applyHudSettings()
-	end)
-	return sec
-end
-
-buildHudControls(pageHud, "Volante", hudState.volante, 3)
-buildHudControls(pageHud, "Acelerador (^)", hudState.acel, 4)
-buildHudControls(pageHud, "Ré (v)", hudState.re, 5)
-buildHudControls(pageHud, "Botão Teleporte (TP)", hudState.tele, 6)
 
 -- ====================== ABA TELEPORTE ======================
 local secTPSave = createSection(pageTele, "Salvar Posição", 1)
@@ -1241,9 +1144,15 @@ local function applyTheme(theme)
 	toggleStroke.Color = menuStroke.Color
 	titleStroke.Color = theme.accent
 	
-	-- COR DA BORDA DO VOLANTE ACOMPANHA O TEMA
+	-- Atualiza a cor da borda do volante e do marcador
 	if wheelOuterStroke then
 		wheelOuterStroke.Color = theme.accent
+	end
+	if topMarkerStroke then
+		topMarkerStroke.Color = theme.accent
+	end
+	if topMarkerFrame then
+		topMarkerFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0) -- Miolo sempre preto
 	end
 
 	for i, sw in ipairs(themeSwatches) do
@@ -1255,7 +1164,7 @@ local function applyTheme(theme)
 	end
 end
 
-local secTheme = createSection(pagePainel, "Tema / Cor", 5)
+local secTheme = createSection(pagePainel, "Tema / Cor", 4)
 local themeGrid = Instance.new("Frame")
 themeGrid.Size = UDim2.new(1, 0, 0, 0)
 themeGrid.AutomaticSize = Enum.AutomaticSize.Y
@@ -1328,11 +1237,6 @@ local connLoop = RunService.RenderStepped:Connect(function(dt)
 			currentCar = found
 			driftOriginals = { front = nil, rear = nil }
 			resetSteer()
-			
-			-- Se mudou o carro, reaplica a gravidade
-			if customGravity ~= 196.2 then
-				applyCustomGravity(customGravity)
-			end
 		end
 	end
 	if not currentCar then currentCar = findPlayerCar() end
@@ -1446,4 +1350,4 @@ player.CharacterAdded:Connect(function()
 	resetSteer()
 end)
 
-print("[AntX v2.5] Carregado! Gravidade individual e Volante simétrico.")
+print("[AntX v3.1] Carregado! Texto em U e marcador customizado.")
