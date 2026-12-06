@@ -1,0 +1,2142 @@
+-- AntX v3.1 (Drift Controller) - versão ajustada
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local camera = workspace.CurrentCamera
+
+local C = {
+	bg = Color3.fromRGB(8, 8, 8),
+	panel = Color3.fromRGB(16, 16, 16),
+	border = Color3.fromRGB(45, 45, 45),
+	title = Color3.fromRGB(235, 235, 235),
+	text = Color3.fromRGB(220, 220, 220),
+	dim = Color3.fromRGB(140, 140, 140),
+	inputBg = Color3.fromRGB(12, 12, 12),
+	apply = Color3.fromRGB(35, 35, 35),
+	green = Color3.fromRGB(0, 170, 60),
+	tabActive = Color3.fromRGB(0, 160, 65),
+	tabInactive = Color3.fromRGB(28, 28, 28),
+	sliderBg = Color3.fromRGB(30, 30, 30),
+	sliderFill = Color3.fromRGB(0, 160, 65),
+	sliderKnob = Color3.fromRGB(240, 240, 240),
+	pink = Color3.fromRGB(230, 80, 130),
+	red = Color3.fromRGB(170, 30, 30),
+}
+
+local connections = {}
+local currentCar = nil
+local driftOriginals = { front = nil, rear = nil }
+
+local motorState = { enabled = false, maxVel = 100, maxTorque = 50000, currentDir = "Parar" }
+local steerState = {
+	enabled = true, maxAngle = 0.55, speed = 2.2, returnSpeed = 4.0,
+	currentSteer = 0, isA = false, isD = false,
+}
+
+local hudState = {
+	volante = { pos = UDim2.new(0.5, 0, 1, -210), size = 160, trans = 0, locked = false },
+	acel    = { pos = UDim2.new(0.5, 150, 1, -80),  size = 60,  trans = 0.3, locked = false },
+	re      = { pos = UDim2.new(0.5, -150, 1, -80), size = 60,  trans = 0.3, locked = false },
+	tele    = { pos = UDim2.new(1, -110, 0.5, -30), size = 60,  trans = 0.3, locked = false },
+}
+
+local uiState = { scale = 0.75, menuLocked = false }
+local savedTP = nil
+local hiddenGameGuis = {}
+
+-- ====================== UTIL ======================
+local function uiCorner(parent, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = parent
+	return c
+end
+
+local function uiStroke(parent, color, thick)
+	local s = Instance.new("UIStroke")
+	s.Color = color or C.border
+	s.Thickness = thick or 1
+	s.Parent = parent
+	return s
+end
+
+local function parseNum(str)
+	return tonumber((tostring(str):gsub(",", ".")))
+end
+
+local function makeDraggable(frame, handle, isLockedFn)
+	local dragging, dragStart, startPos = false, nil, nil
+	handle = handle or frame
+
+	handle.InputBegan:Connect(function(input)
+		if isLockedFn and isLockedFn() then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+
+	local conn = UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if isLockedFn and isLockedFn() then dragging = false; return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	table.insert(connections, conn)
+
+	local conn2 = UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	table.insert(connections, conn2)
+end
+
+-- ====================== FÍSICA ======================
+local function findPlayerCar()
+	if player.Character then
+		local hum = player.Character:FindFirstChildOfClass("Humanoid")
+		if hum and hum.SeatPart then
+			local obj = hum.SeatPart
+			while obj and obj ~= workspace do
+				if obj.Parent and obj.Parent.Name == "Cars" then return obj end
+				local stats = obj:FindFirstChild("Stats")
+				if stats and stats:FindFirstChild("Owner") then return obj end
+				obj = obj.Parent
+			end
+		end
+	end
+	local carsFolder = workspace:FindFirstChild("Cars")
+	if not carsFolder then return nil end
+	local myName = player.Name
+	for _, car in ipairs(carsFolder:GetChildren()) do
+		if car:IsA("Model") then
+			local stats = car:FindFirstChild("Stats")
+			if stats then
+				local owner = stats:FindFirstChild("Owner")
+				if owner then
+					local v = owner.Value
+					if v == myName or v == player or v == player.UserId or tostring(v):lower() == myName:lower() then return car end
+				end
+			end
+			if car.Name:lower():find(myName:lower(), 1, true) then return car end
+			local seat = car:FindFirstChildWhichIsA("VehicleSeat", true) or car:FindFirstChildWhichIsA("Seat", true)
+			if seat and seat.Occupant and seat.Occupant.Parent == player.Character then return car end
+		end
+	end
+	return nil
+end
+
+local function isPlayerInCar(car)
+	if not player.Character or not car then return false end
+	local hum = player.Character:FindFirstChildOfClass("Humanoid")
+	if not hum or not hum.SeatPart then return false end
+	return hum.SeatPart:IsDescendantOf(car)
+end
+
+local WHEEL_PREFIXES = { front = {"FL", "FR"}, rear = {"RL", "RR"} }
+
+local function getWheels(car, group)
+	local result = {}
+	if not car then return result end
+	for _, obj in ipairs(car:GetChildren()) do
+		for _, pfx in ipairs(WHEEL_PREFIXES[group]) do
+			if obj.Name == pfx or obj.Name:match("^" .. pfx .. "_%d+$") then
+				local w = obj:FindFirstChild("Wheel")
+				if w and w:IsA("BasePart") then table.insert(result, w) end
+				local sw = obj:FindFirstChild("SecondaryWheel")
+				if sw and sw:IsA("BasePart") then table.insert(result, sw) end
+			end
+		end
+	end
+	return result
+end
+
+local function readPhysics(wheel)
+	local p = wheel.CustomPhysicalProperties
+	if typeof(p) == "PhysicalProperties" then
+		return { density = p.Density, friction = p.Friction, elasticity = p.Elasticity, frictionWeight = p.FrictionWeight, elasticityWeight = p.ElasticityWeight }
+	end
+	return { density = 0.7, friction = 0.3, elasticity = 0.5, frictionWeight = 1.0, elasticityWeight = 1.0 }
+end
+
+local function applyDrift(group, friction, frictionWeight)
+	if not currentCar then return false end
+	local wheels = getWheels(currentCar, group)
+	if #wheels == 0 then return false end
+	if not driftOriginals[group] then driftOriginals[group] = readPhysics(wheels[1]) end
+	local base = driftOriginals[group]
+	for _, w in ipairs(wheels) do
+		w.CustomPhysicalProperties = PhysicalProperties.new(base.density, friction, base.elasticity, frictionWeight, base.elasticityWeight)
+	end
+	return true
+end
+
+local function obterConstraints()
+	if not currentCar then return nil end
+	local constraints = currentCar:FindFirstChild("Constraints")
+	if not constraints then return nil end
+	for _, item in pairs(constraints:GetChildren()) do
+		if item.Name == "Front" or item.Name == "Rear" then item.Name = "Rodas" end
+	end
+	return constraints
+end
+
+local function aplicarMotor(direcao)
+	if not motorState.enabled then return end
+	local constraints = obterConstraints()
+	if not constraints then return end
+	local velocidadeAlvo = 0
+	if direcao == "Frente" then velocidadeAlvo = -math.abs(motorState.maxVel)
+	elseif direcao == "Re" then velocidadeAlvo = math.abs(motorState.maxVel) end
+	if direcao ~= "Parar" and not isPlayerInCar(currentCar) then velocidadeAlvo = 0 end
+	for _, motor in pairs(constraints:GetChildren()) do
+		if motor.Name == "Rodas" and (motor:IsA("CylindricalConstraint") or motor:IsA("HingeConstraint")) then
+			motor.ActuatorType = Enum.ActuatorType.Motor
+			motor.MotorMaxTorque = motorState.maxTorque
+			motor.AngularVelocity = velocidadeAlvo
+		end
+	end
+end
+
+local function applySteerAngle(angle)
+	if not currentCar then return end
+	for _, name in ipairs({"FR", "FL"}) do
+		local wheel = currentCar:FindFirstChild(name)
+		if wheel then
+			local axel = wheel:FindFirstChild("Axel")
+			if axel then
+				local attachment = axel:FindFirstChild("Attachment0")
+				if attachment then
+					local axis = attachment.Axis
+					attachment.Axis = Vector3.new(axis.X, axis.Y, angle)
+				end
+			end
+		end
+	end
+end
+
+local function resetSteer()
+	steerState.isA = false
+	steerState.isD = false
+	steerState.currentSteer = 0
+	applySteerAngle(0)
+end
+
+-- ====================== TELEPORTE ======================
+local function teleportCarTo(targetCFrame)
+	if not currentCar then return false end
+	local primary = currentCar.PrimaryPart or currentCar:FindFirstChildWhichIsA("BasePart", true)
+	if not primary then return false end
+	local parts = {}
+	for _, d in ipairs(currentCar:GetDescendants()) do
+		if d:IsA("BasePart") then table.insert(parts, d) end
+	end
+	local rel = {}
+	for _, p in ipairs(parts) do rel[p] = primary.CFrame:ToObjectSpace(p.CFrame) end
+	for _, p in ipairs(parts) do pcall(function() p.AssemblyLinearVelocity = Vector3.zero; p.AssemblyAngularVelocity = Vector3.zero end) end
+	for _, p in ipairs(parts) do pcall(function() p.CFrame = targetCFrame * rel[p] end) end
+	for _, p in ipairs(parts) do pcall(function() p.AssemblyLinearVelocity = Vector3.zero; p.AssemblyAngularVelocity = Vector3.zero end) end
+	task.spawn(function()
+		task.wait()
+		for _, p in ipairs(parts) do pcall(function() p.AssemblyLinearVelocity = Vector3.zero; p.AssemblyAngularVelocity = Vector3.zero end) end
+	end)
+	return true
+end
+
+local function doTeleport()
+	if not savedTP then return false, "sem posicao" end
+	if currentCar and isPlayerInCar(currentCar) then
+		return teleportCarTo(savedTP)
+	elseif player.Character then
+		local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			hrp.CFrame = savedTP
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+			return true
+		end
+	end
+	return false, "sem personagem"
+end
+
+-- ====================== INTERFACE ======================
+local old = playerGui:FindFirstChild("CDTController")
+if old then old:Destroy() end
+local old2 = playerGui:FindFirstChild("AntX")
+if old2 then old2:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "AntX"
+sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sg.IgnoreGuiInset = true
+sg.DisplayOrder = 2147483647
+sg.Parent = playerGui
+
+sg:GetPropertyChangedSignal("Parent"):Connect(function()
+	if not sg.Parent then
+		for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	end
+end)
+
+local toggleBtn = Instance.new("ImageButton")
+toggleBtn.Size = UDim2.new(0, 48, 0, 48)
+toggleBtn.Position = UDim2.new(0, 14, 0.5, -24)
+toggleBtn.BackgroundTransparency = 1
+toggleBtn.Image = "rbxassetid://129949743850112"
+toggleBtn.ScaleType = Enum.ScaleType.Crop
+toggleBtn.Parent = sg
+uiCorner(toggleBtn, 999)
+local toggleStroke = uiStroke(toggleBtn, C.border, 2)
+makeDraggable(toggleBtn)
+
+local menu = Instance.new("Frame")
+menu.Size = UDim2.new(0, 460, 0, 560)
+menu.Position = UDim2.new(0.5, -230, 0.5, -280)
+menu.BackgroundColor3 = C.bg
+menu.Visible = false
+menu.ClipsDescendants = true
+menu.Parent = sg
+uiCorner(menu, 12)
+local menuStroke = uiStroke(menu, C.border, 1.5)
+
+local bgImage = Instance.new("ImageLabel")
+bgImage.Size = UDim2.new(1, 0, 1, 0)
+bgImage.BackgroundTransparency = 1
+bgImage.Image = "rbxassetid://86209116981905"
+bgImage.ScaleType = Enum.ScaleType.Crop
+bgImage.ZIndex = 0
+bgImage.Parent = menu
+
+local overlay = Instance.new("Frame")
+overlay.Size = UDim2.new(1, 0, 1, 0)
+overlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+overlay.BackgroundTransparency = 0.45
+overlay.BorderSizePixel = 0
+overlay.ZIndex = 1
+overlay.Parent = menu
+
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = uiState.scale
+uiScale.Parent = menu
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 36)
+titleBar.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+titleBar.BackgroundTransparency = 0.35
+titleBar.ZIndex = 2
+titleBar.Parent = menu
+uiCorner(titleBar, 12)
+
+local titleFix = Instance.new("Frame")
+titleFix.Size = UDim2.new(1, 0, 0.5, 0)
+titleFix.Position = UDim2.new(0, 0, 0.5, 0)
+titleFix.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+titleFix.BackgroundTransparency = 0.35
+titleFix.BorderSizePixel = 0
+titleFix.ZIndex = 2
+titleFix.Parent = titleBar
+
+local phrase = Instance.new("TextLabel")
+phrase.BackgroundTransparency = 1
+phrase.Size = UDim2.new(1, -90, 1, 0)
+phrase.Position = UDim2.new(0, 12, 0, 0)
+phrase.Text = "quem não xita não brilha. 🔥"
+phrase.Font = Enum.Font.GothamBold
+phrase.TextSize = 13
+phrase.TextColor3 = Color3.fromRGB(255, 255, 255)
+phrase.TextXAlignment = Enum.TextXAlignment.Left
+phrase.ZIndex = 3
+phrase.Parent = titleBar
+
+local fpsLabel = Instance.new("TextLabel")
+fpsLabel.BackgroundTransparency = 1
+fpsLabel.Size = UDim2.new(0, 70, 1, 0)
+fpsLabel.Position = UDim2.new(1, -78, 0, 0)
+fpsLabel.Text = "fps: --"
+fpsLabel.Font = Enum.Font.GothamMedium
+fpsLabel.TextSize = 11
+fpsLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+fpsLabel.TextXAlignment = Enum.TextXAlignment.Right
+fpsLabel.ZIndex = 3
+fpsLabel.Parent = titleBar
+
+makeDraggable(menu, titleBar, function() return uiState.menuLocked end)
+
+local tabBarFrame = Instance.new("Frame")
+tabBarFrame.Size = UDim2.new(1, -12, 0, 30)
+tabBarFrame.Position = UDim2.new(0, 6, 0, 42)
+tabBarFrame.BackgroundTransparency = 1
+tabBarFrame.ClipsDescendants = true
+tabBarFrame.ZIndex = 2
+tabBarFrame.Parent = menu
+
+local tabScroll = Instance.new("ScrollingFrame")
+tabScroll.Size = UDim2.new(1, 0, 1, 0)
+tabScroll.BackgroundTransparency = 1
+tabScroll.BorderSizePixel = 0
+tabScroll.ScrollBarThickness = 3
+tabScroll.ScrollBarImageColor3 = Color3.fromRGB(70, 70, 70)
+tabScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+tabScroll.AutomaticCanvasSize = Enum.AutomaticSize.X
+tabScroll.ScrollingDirection = Enum.ScrollingDirection.X
+tabScroll.ZIndex = 2
+tabScroll.Parent = tabBarFrame
+
+local tabLayout = Instance.new("UIListLayout")
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.Padding = UDim.new(0, 4)
+tabLayout.Parent = tabScroll
+
+local tabs, pages = {}, {}
+local function createTab(name)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 84, 0, 28)
+	btn.BackgroundColor3 = C.tabInactive
+	btn.BackgroundTransparency = 0.35
+	btn.Text = name
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.TextColor3 = C.dim
+	btn.AutoButtonColor = false
+	btn.ZIndex = 3
+	btn.Parent = tabScroll
+	uiCorner(btn, 7)
+
+	local page = Instance.new("ScrollingFrame")
+	page.Size = UDim2.new(1, -16, 1, -82)
+	page.Position = UDim2.new(0, 8, 0, 76)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 4
+	page.ScrollBarImageColor3 = Color3.fromRGB(70, 70, 70)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.Visible = false
+	page.ZIndex = 2
+	page.Parent = menu
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 4)
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.PaddingLeft = UDim.new(0, 2)
+	pad.PaddingRight = UDim.new(0, 2)
+	pad.Parent = page
+
+	local list = Instance.new("UIListLayout")
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 8)
+	list.Parent = page
+
+	tabs[name] = btn
+	pages[name] = page
+
+	btn.MouseButton1Click:Connect(function()
+		for n, b in pairs(tabs) do
+			b.BackgroundColor3 = (n == name) and C.tabActive or C.tabInactive
+			b.TextColor3 = (n == name) and C.text or C.dim
+			if n == name then
+				pages[n].Visible = true
+				pages[n].Position = UDim2.new(0, 8, 0, 86)
+				TweenService:Create(pages[n], TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					Position = UDim2.new(0, 8, 0, 76),
+				}):Play()
+			else
+				pages[n].Visible = false
+			end
+		end
+	end)
+	return page
+end
+
+local pageCarro  = createTab("Carro")
+local pageHud    = createTab("HUD")
+local pageTele   = createTab("Teleporte")
+local pagePainel = createTab("Painel")
+
+tabs["Carro"].BackgroundColor3 = C.tabActive
+tabs["Carro"].TextColor3 = C.text
+pages["Carro"].Visible = true
+
+local themedButtons = {}
+local function createSection(parent, title, order)
+	local sec = Instance.new("Frame")
+	sec.BackgroundColor3 = C.panel
+	sec.BackgroundTransparency = 0.4
+	sec.AutomaticSize = Enum.AutomaticSize.Y
+	sec.Size = UDim2.new(1, 0, 0, 0)
+	sec.LayoutOrder = order
+	sec.ZIndex = 2
+	sec.Parent = parent
+	uiCorner(sec, 8)
+	uiStroke(sec, C.border, 1)
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 8)
+	pad.PaddingBottom = UDim.new(0, 8)
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = sec
+
+	local list = Instance.new("UIListLayout")
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 6)
+	list.Parent = sec
+
+	local header = Instance.new("TextLabel")
+	header.BackgroundTransparency = 1
+	header.Size = UDim2.new(1, 0, 0, 16)
+	header.Text = title
+	header.Font = Enum.Font.GothamBold
+	header.TextSize = 12
+	header.TextColor3 = C.title
+	header.TextXAlignment = Enum.TextXAlignment.Left
+	header.LayoutOrder = 0
+	header.ZIndex = 3
+	header.Parent = sec
+	return sec
+end
+
+local function makeButton(parent, text, order, callback)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 30)
+	btn.BackgroundColor3 = C.apply
+	btn.BackgroundTransparency = 0.35
+	btn.Text = text
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.TextColor3 = C.text
+	btn.LayoutOrder = order
+	btn.ZIndex = 3
+	btn.Parent = parent
+	uiCorner(btn, 6)
+	table.insert(themedButtons, btn)
+	btn.MouseButton1Click:Connect(callback)
+	return btn
+end
+
+local function makeSliderWithInput(parent, label, minV, maxV, default, order, decimals, onChanged)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 50)
+	row.BackgroundTransparency = 1
+	row.LayoutOrder = order
+	row.ZIndex = 2
+	row.Parent = parent
+
+	local top = Instance.new("Frame")
+	top.Size = UDim2.new(1, 0, 0, 22)
+	top.BackgroundTransparency = 1
+	top.ZIndex = 2
+	top.Parent = row
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(0.5, 0, 1, 0)
+	lbl.Text = label
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 11
+	lbl.TextColor3 = C.dim
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 3
+	lbl.Parent = top
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0, 100, 0, 22)
+	box.Position = UDim2.new(1, -100, 0.5, -11)
+	box.BackgroundColor3 = C.inputBg
+	box.BackgroundTransparency = 0.3
+	box.Text = string.format("%." .. (decimals or 2) .. "f", default)
+	box.Font = Enum.Font.GothamMedium
+	box.TextSize = 11
+	box.TextColor3 = C.text
+	box.ClearTextOnFocus = false
+	box.ZIndex = 3
+	box.Parent = top
+	uiCorner(box, 5)
+	uiStroke(box, C.border, 1)
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, 0, 0, 10)
+	track.Position = UDim2.new(0, 0, 0, 30)
+	track.BackgroundColor3 = C.sliderBg
+	track.BackgroundTransparency = 0.3
+	track.BorderSizePixel = 0
+	track.ZIndex = 2
+	track.Parent = row
+	uiCorner(track, 5)
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0, 0, 1, 0)
+	fill.BackgroundColor3 = C.sliderFill
+	fill.BorderSizePixel = 0
+	fill.ZIndex = 2
+	fill.Parent = track
+	uiCorner(fill, 5)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 16, 0, 16)
+	knob.Position = UDim2.new(0, -8, 0.5, -8)
+	knob.BackgroundColor3 = C.sliderKnob
+	knob.BorderSizePixel = 0
+	knob.ZIndex = 3
+	knob.Parent = track
+	uiCorner(knob, 8)
+	uiStroke(knob, C.border, 1)
+
+	local value = default
+	local dragging = false
+
+	local function fmt(v) return string.format("%." .. (decimals or 2) .. "f", v) end
+	local function setVisual(v)
+		local pct = math.clamp((v - minV) / math.max(maxV - minV, 1e-9), 0, 1)
+		fill.Size = UDim2.new(pct, 0, 1, 0)
+		knob.Position = UDim2.new(pct, -8, 0.5, -8)
+	end
+	local function setValue(v, skipBox)
+		value = v
+		setVisual(v)
+		if not skipBox then box.Text = fmt(v) end
+		if onChanged then onChanged(v) end
+	end
+	setValue(default, false)
+
+	local function fromX(x)
+		local absPos = track.AbsolutePosition.X
+		local absSize = track.AbsoluteSize.X
+		if absSize <= 0 then return end
+		local pct = math.clamp((x - absPos) / absSize, 0, 1)
+		setValue(minV + pct * (maxV - minV), false)
+	end
+
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			fromX(input.Position.X)
+		end
+	end)
+	knob.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+		end
+	end)
+
+	local conn = UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			fromX(input.Position.X)
+		end
+	end)
+	table.insert(connections, conn)
+
+	local conn2 = UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	table.insert(connections, conn2)
+
+	box.FocusLost:Connect(function()
+		local v = parseNum(box.Text)
+		if v then setValue(v, true); box.Text = fmt(v)
+		else box.Text = fmt(value) end
+	end)
+
+	return {
+		get = function() return value end,
+		set = function(v) setValue(v, false) end,
+		box = box,
+	}
+end
+
+-- ====================== ABA CARRO ======================
+local secDrift = createSection(pageCarro, "Drift", 1)
+local frictionCtrl = makeSliderWithInput(secDrift, "Friction", 0.01, 10, 0.30, 1, 2)
+local weightCtrl   = makeSliderWithInput(secDrift, "Weight", 0.10, 50, 1.00, 2, 2)
+makeButton(secDrift, "Aplicar Drift", 3, function()
+	if not currentCar then currentCar = findPlayerCar() end
+	applyDrift("front", frictionCtrl.get(), weightCtrl.get())
+	applyDrift("rear", frictionCtrl.get(), weightCtrl.get())
+end)
+
+local secMotor = createSection(pageCarro, "Motor", 2)
+local velCtrl    = makeSliderWithInput(secMotor, "Velocidade", 10, 1000, 100, 1, 0)
+local torqueCtrl = makeSliderWithInput(secMotor, "Torque", 1000, 200000, 50000, 2, 0)
+makeButton(secMotor, "Aplicar Motor", 3, function()
+	if not currentCar then currentCar = findPlayerCar() end
+	motorState.maxVel = velCtrl.get()
+	motorState.maxTorque = torqueCtrl.get()
+	motorState.enabled = true
+end)
+
+local secSteer = createSection(pageCarro, "Direção / Volante", 3)
+local angleCtrl  = makeSliderWithInput(secSteer, "Max Angle", 0.10, 1.20, 0.55, 1, 2)
+local speedCtrl  = makeSliderWithInput(secSteer, "Sensibilidade", 0.5, 5.0, 2.2, 2, 1)
+local returnCtrl = makeSliderWithInput(secSteer, "Retorno ao Centro", 1.0, 8.0, 4.0, 3, 1)
+makeButton(secSteer, "Aplicar Direção", 4, function()
+	steerState.maxAngle = angleCtrl.get()
+	steerState.speed = speedCtrl.get()
+	steerState.returnSpeed = returnCtrl.get()
+	steerState.enabled = true
+end)
+
+-- ====================== HUD ======================
+local wheelFrame, acelBtn, reBtn, teleBtn
+local wheelOuter, wheelRotation, maxWheelRotation = nil, 0, 120
+local wheelOuterStroke, topMarkerFrame, topMarkerStroke
+
+local function updateWheelVisual()
+	if wheelOuter then wheelOuter.Rotation = wheelRotation end
+end
+
+local function applyHudSettings()
+	if wheelFrame then
+		wheelFrame.Position = hudState.volante.pos
+		wheelFrame.Size = UDim2.new(0, hudState.volante.size, 0, hudState.volante.size)
+		if wheelOuter then
+			wheelOuter.BackgroundTransparency = hudState.volante.trans
+		end
+	end
+	local function applyBtn(btn, st)
+		if not btn then return end
+		btn.Position = st.pos
+		btn.Size = UDim2.new(0, st.size, 0, st.size)
+		btn.BackgroundTransparency = st.trans
+		btn.TextTransparency = st.trans
+		local s = btn:FindFirstChildOfClass("UIStroke")
+		if s then s.Transparency = st.trans end
+	end
+	applyBtn(acelBtn, hudState.acel)
+	applyBtn(reBtn, hudState.re)
+	applyBtn(teleBtn, hudState.tele)
+end
+
+wheelFrame = Instance.new("Frame")
+wheelFrame.Name = "SteeringWheel"
+wheelFrame.Size = UDim2.new(0, hudState.volante.size, 0, hudState.volante.size)
+wheelFrame.Position = hudState.volante.pos
+wheelFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+wheelFrame.BackgroundTransparency = 1
+wheelFrame.Visible = UserInputService.TouchEnabled
+wheelFrame.ZIndex = 20
+wheelFrame.Active = true
+wheelFrame.Parent = sg
+
+wheelOuter = Instance.new("Frame")
+wheelOuter.Size = UDim2.new(1, 0, 1, 0)
+wheelOuter.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
+wheelOuter.BackgroundTransparency = hudState.volante.trans
+wheelOuter.BorderSizePixel = 0
+wheelOuter.Active = true
+wheelOuter.Parent = wheelFrame
+uiCorner(wheelOuter, 999)
+wheelOuterStroke = uiStroke(wheelOuter, Color3.fromRGB(90, 90, 90), 3)
+
+local wheelInnerRing = Instance.new("Frame")
+wheelInnerRing.Size = UDim2.new(0.80, 0, 0.80, 0)
+wheelInnerRing.Position = UDim2.new(0.10, 0, 0.10, 0)
+wheelInnerRing.BackgroundTransparency = 1
+wheelInnerRing.Parent = wheelOuter
+uiCorner(wheelInnerRing, 999)
+uiStroke(wheelInnerRing, Color3.fromRGB(65, 65, 65), 1)
+
+local wheelCenter = Instance.new("Frame")
+wheelCenter.Size = UDim2.new(0.34, 0, 0.34, 0)
+wheelCenter.Position = UDim2.new(0.33, 0, 0.33, 0)
+wheelCenter.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+wheelCenter.BorderSizePixel = 0
+wheelCenter.Parent = wheelOuter
+uiCorner(wheelCenter, 999)
+uiStroke(wheelCenter, Color3.fromRGB(85, 85, 85), 2)
+
+topMarkerFrame = Instance.new("Frame")
+topMarkerFrame.Size = UDim2.new(0, 12, 0, 16)
+topMarkerFrame.Position = UDim2.new(0.5, -6, 0, -4)
+topMarkerFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+topMarkerFrame.BorderSizePixel = 0
+topMarkerFrame.ZIndex = 5
+topMarkerFrame.Parent = wheelOuter
+uiCorner(topMarkerFrame, 6)
+topMarkerStroke = uiStroke(topMarkerFrame, Color3.fromRGB(90, 90, 90), 2)
+
+local function getAngleFromCenter(inputPos)
+	local absPos = wheelFrame.AbsolutePosition
+	local absSize = wheelFrame.AbsoluteSize
+	local cx = absPos.X + absSize.X / 2
+	local cy = absPos.Y + absSize.Y / 2
+	return math.deg(math.atan2(inputPos.Y - cy, inputPos.X - cx))
+end
+
+local function isNearCenter(inputPos)
+	local absPos = wheelFrame.AbsolutePosition
+	local absSize = wheelFrame.AbsoluteSize
+	local cx = absPos.X + absSize.X / 2
+	local cy = absPos.Y + absSize.Y / 2
+	local dx = inputPos.X - cx
+	local dy = inputPos.Y - cy
+	return math.sqrt(dx*dx + dy*dy) < (absSize.X * 0.20)
+end
+
+local activeRotateInput = nil
+local activeMoveInput = nil
+local startAngle, startRotation = 0, 0
+local moveStartPos, moveStartFramePos = nil, nil
+
+wheelOuter.InputBegan:Connect(function(input)
+	if not (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then return end
+	if activeRotateInput or activeMoveInput then return end
+	if isNearCenter(input.Position) then
+		if not hudState.volante.locked then
+			activeMoveInput = input
+			moveStartPos = input.Position
+			moveStartFramePos = wheelFrame.Position
+		end
+	else
+		activeRotateInput = input
+		startAngle = getAngleFromCenter(input.Position)
+		startRotation = wheelRotation
+	end
+end)
+
+local wheelConn = UserInputService.InputChanged:Connect(function(input)
+	if input == activeMoveInput then
+		if hudState.volante.locked then activeMoveInput = nil; return end
+		local d = input.Position - moveStartPos
+		wheelFrame.Position = UDim2.new(
+			moveStartFramePos.X.Scale, moveStartFramePos.X.Offset + d.X,
+			moveStartFramePos.Y.Scale, moveStartFramePos.Y.Offset + d.Y
+		)
+		hudState.volante.pos = wheelFrame.Position
+	elseif input == activeRotateInput then
+		local curr = getAngleFromCenter(input.Position)
+		local delta = curr - startAngle
+		if delta > 180 then delta = delta - 360 end
+		if delta < -180 then delta = delta + 360 end
+		wheelRotation = math.clamp(startRotation + delta, -maxWheelRotation, maxWheelRotation)
+		updateWheelVisual()
+		local normalized = math.clamp(wheelRotation / maxWheelRotation, -1, 1)
+		steerState.currentSteer = normalized * steerState.maxAngle
+		applySteerAngle(steerState.currentSteer)
+	end
+end)
+table.insert(connections, wheelConn)
+
+local wheelEndConn = UserInputService.InputEnded:Connect(function(input)
+	if input == activeRotateInput then
+		activeRotateInput = nil
+	elseif input == activeMoveInput then
+		activeMoveInput = nil
+	end
+end)
+table.insert(connections, wheelEndConn)
+
+local function buildHudControls(parentSec, labelTitle, state, order)
+	local sec = createSection(parentSec, labelTitle, order)
+	makeSliderWithInput(sec, "Posição X (0-1)", 0, 1, state.pos.X.Scale, 1, 2, function(v)
+		if not state.locked then
+			state.pos = UDim2.new(v, 0, state.pos.Y.Scale, 0)
+			applyHudSettings()
+		end
+	end)
+	makeSliderWithInput(sec, "Posição Y (0-1)", 0, 1, state.pos.Y.Scale, 2, 2, function(v)
+		if not state.locked then
+			state.pos = UDim2.new(state.pos.X.Scale, 0, v, 0)
+			applyHudSettings()
+		end
+	end)
+	makeSliderWithInput(sec, "Tamanho", 40, 260, state.size, 3, 0, function(v)
+		state.size = v
+		applyHudSettings()
+	end)
+	makeSliderWithInput(sec, "Transparência", 0, 1, state.trans, 4, 2, function(v)
+		state.trans = v
+		applyHudSettings()
+	end)
+	return sec
+end
+
+local secHudGeral = createSection(pageHud, "Geral", 1)
+local hudInfo = Instance.new("TextLabel")
+hudInfo.BackgroundTransparency = 1
+hudInfo.Size = UDim2.new(1, 0, 0, 40)
+hudInfo.Text = "Ajuste em tempo real. Quando travado o elemento não se move."
+hudInfo.Font = Enum.Font.Gotham
+hudInfo.TextSize = 11
+hudInfo.TextColor3 = C.dim
+hudInfo.TextWrapped = true
+hudInfo.TextXAlignment = Enum.TextXAlignment.Left
+hudInfo.TextYAlignment = Enum.TextYAlignment.Top
+hudInfo.LayoutOrder = 1
+hudInfo.ZIndex = 3
+hudInfo.Parent = secHudGeral
+
+makeButton(secHudGeral, "Resetar Posições Padrão", 2, function()
+	hudState.volante.pos = UDim2.new(0.5, 0, 1, -210)
+	hudState.acel.pos    = UDim2.new(0.5, 150, 1, -80)
+	hudState.re.pos      = UDim2.new(0.5, -150, 1, -80)
+	hudState.tele.pos    = UDim2.new(1, -110, 0.5, -30)
+	applyHudSettings()
+end)
+
+local secLocks = createSection(pageHud, "Travar Elementos", 2)
+local function makeLockRow(label, state, order)
+	local btn = makeButton(secLocks, label, order, function()
+		state.locked = not state.locked
+		if state.locked then
+			btn.BackgroundColor3 = Color3.fromRGB(0, 140, 50)
+			btn.BackgroundTransparency = 0.65
+		else
+			btn.BackgroundColor3 = C.apply
+			btn.BackgroundTransparency = 0.35
+		end
+	end)
+end
+makeLockRow("Volante", hudState.volante, 1)
+makeLockRow("Acelerador", hudState.acel, 2)
+makeLockRow("Ré", hudState.re, 3)
+makeLockRow("Teleporte", hudState.tele, 4)
+
+buildHudControls(pageHud, "Volante", hudState.volante, 3)
+buildHudControls(pageHud, "Acelerador", hudState.acel, 4)
+buildHudControls(pageHud, "Ré", hudState.re, 5)
+buildHudControls(pageHud, "Teleporte", hudState.tele, 6)
+
+-- ====================== BOTÕES HUD ======================
+local function makeActionBtn(name, text, state, onPress, onRelease)
+	local btn = Instance.new("TextButton")
+	btn.Name = name
+	btn.Size = UDim2.new(0, state.size, 0, state.size)
+	btn.Position = state.pos
+	btn.AnchorPoint = Vector2.new(0.5, 0.5)
+	btn.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+	btn.BackgroundTransparency = state.trans
+	btn.Text = text
+	btn.Font = Enum.Font.GothamBlack
+	btn.TextSize = 22
+	btn.TextColor3 = Color3.new(1, 1, 1)
+	btn.TextTransparency = state.trans
+	btn.AutoButtonColor = false
+	btn.ZIndex = 20
+	btn.Parent = sg
+	uiCorner(btn, 10)
+	local stroke = uiStroke(btn, Color3.fromRGB(90, 90, 90), 1.5)
+	stroke.Transparency = state.trans
+
+	local activeInput = nil
+	btn.InputBegan:Connect(function(input)
+		if not (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then return end
+		activeInput = input
+		if onPress then onPress() end
+	end)
+	btn.InputEnded:Connect(function(input)
+		if input ~= activeInput then return end
+		activeInput = nil
+		if onRelease then onRelease() end
+	end)
+	local conn = UserInputService.InputEnded:Connect(function(input)
+		if input == activeInput then
+			activeInput = nil
+			if onRelease then onRelease() end
+		end
+	end)
+	table.insert(connections, conn)
+
+	makeDraggable(btn, btn, function() return state.locked end)
+	return btn
+end
+
+acelBtn = makeActionBtn("Acel", "^", hudState.acel, function()
+	if not currentCar then currentCar = findPlayerCar() end
+	if not isPlayerInCar(currentCar) then return end
+	motorState.enabled = true
+	motorState.currentDir = "Frente"
+	aplicarMotor("Frente")
+end, function()
+	motorState.currentDir = "Parar"
+	aplicarMotor("Parar")
+end)
+
+reBtn = makeActionBtn("Re", "v", hudState.re, function()
+	if not currentCar then currentCar = findPlayerCar() end
+	if not isPlayerInCar(currentCar) then return end
+	motorState.enabled = true
+	motorState.currentDir = "Re"
+	aplicarMotor("Re")
+end, function()
+	motorState.currentDir = "Parar"
+	aplicarMotor("Parar")
+end)
+
+teleBtn = makeActionBtn("Teleporte", "TP", hudState.tele, function()
+	local ok = doTeleport()
+	teleBtn.Text = ok and "✓" or "!"
+	task.delay(1, function() teleBtn.Text = "TP" end)
+end, nil)
+
+-- ====================== ABA TELEPORTE ======================
+local secTPSave = createSection(pageTele, "Salvar Posição", 1)
+local tpInfo = Instance.new("TextLabel")
+tpInfo.BackgroundTransparency = 1
+tpInfo.Size = UDim2.new(1, 0, 0, 32)
+tpInfo.Text = "Salve a posição atual. O botão TP leva o carro (se dentro) ou o personagem."
+tpInfo.Font = Enum.Font.Gotham
+tpInfo.TextSize = 11
+tpInfo.TextColor3 = C.dim
+tpInfo.TextWrapped = true
+tpInfo.TextXAlignment = Enum.TextXAlignment.Left
+tpInfo.LayoutOrder = 1
+tpInfo.ZIndex = 3
+tpInfo.Parent = secTPSave
+
+local tpCoordLbl = Instance.new("TextLabel")
+tpCoordLbl.BackgroundTransparency = 1
+tpCoordLbl.Size = UDim2.new(1, 0, 0, 16)
+tpCoordLbl.Text = "Nenhuma posição salva"
+tpCoordLbl.Font = Enum.Font.Gotham
+tpCoordLbl.TextSize = 10
+tpCoordLbl.TextColor3 = C.dim
+tpCoordLbl.TextXAlignment = Enum.TextXAlignment.Left
+tpCoordLbl.LayoutOrder = 2
+tpCoordLbl.ZIndex = 3
+tpCoordLbl.Parent = secTPSave
+
+makeButton(secTPSave, "Salvar Posição Atual", 3, function()
+	if currentCar and isPlayerInCar(currentCar) then
+		local primary = currentCar.PrimaryPart or currentCar:FindFirstChildWhichIsA("BasePart", true)
+		if primary then savedTP = primary.CFrame end
+	elseif player.Character then
+		local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then savedTP = hrp.CFrame end
+	end
+	if savedTP then
+		local p = savedTP.Position
+		tpCoordLbl.Text = string.format("Salvo: X=%.1f Y=%.1f Z=%.1f", p.X, p.Y, p.Z)
+		tpCoordLbl.TextColor3 = C.green
+	end
+end)
+
+makeButton(secTPSave, "Teleportar para Posição Salva", 4, function()
+	local ok, err = doTeleport()
+	if not ok then
+		tpCoordLbl.Text = "Erro: " .. tostring(err)
+		tpCoordLbl.TextColor3 = Color3.fromRGB(220, 60, 60)
+	end
+end)
+
+makeButton(secTPSave, "Limpar Posição Salva", 5, function()
+	savedTP = nil
+	tpCoordLbl.Text = "Nenhuma posição salva"
+	tpCoordLbl.TextColor3 = C.dim
+end)
+
+-- ====================== ABA PAINEL ======================
+local secUISize = createSection(pagePainel, "Tamanho da Interface", 1)
+local uiScaleLabel = Instance.new("TextLabel")
+uiScaleLabel.BackgroundTransparency = 1
+uiScaleLabel.Size = UDim2.new(1, 0, 0, 18)
+uiScaleLabel.Text = string.format("Escala atual: %.2f", uiState.scale)
+uiScaleLabel.Font = Enum.Font.Gotham
+uiScaleLabel.TextSize = 11
+uiScaleLabel.TextColor3 = C.dim
+uiScaleLabel.TextXAlignment = Enum.TextXAlignment.Left
+uiScaleLabel.LayoutOrder = 1
+uiScaleLabel.ZIndex = 3
+uiScaleLabel.Parent = secUISize
+
+local setUIScale
+setUIScale = function(newScale, center)
+	newScale = math.clamp(newScale, 0.4, 1.5)
+	uiState.scale = newScale
+	TweenService:Create(uiScale, TweenInfo.new(0.2), { Scale = newScale }):Play()
+	uiScaleLabel.Text = string.format("Escala atual: %.2f", newScale)
+	if center then
+		task.defer(function()
+			task.wait(0.05)
+			local vp = camera.ViewportSize
+			local w = menu.AbsoluteSize.X * newScale
+			local h = menu.AbsoluteSize.Y * newScale
+			TweenService:Create(menu, TweenInfo.new(0.2), { Position = UDim2.new(0, (vp.X - w) / 2, 0, (vp.Y - h) / 2) }):Play()
+		end)
+	end
+end
+
+local sizeRow = Instance.new("Frame")
+sizeRow.Size = UDim2.new(1, 0, 0, 28)
+sizeRow.BackgroundTransparency = 1
+sizeRow.LayoutOrder = 2
+sizeRow.ZIndex = 2
+sizeRow.Parent = secUISize
+
+local function sizeBtn(text, scale, x)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(0.23, 0, 1, 0)
+	b.Position = UDim2.new(x, 0, 0, 0)
+	b.BackgroundColor3 = C.apply
+	b.BackgroundTransparency = 0.35
+	b.Text = text
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 11
+	b.TextColor3 = C.text
+	b.ZIndex = 3
+	b.Parent = sizeRow
+	uiCorner(b, 6)
+	table.insert(themedButtons, b)
+	b.MouseButton1Click:Connect(function() setUIScale(scale, true) end)
+end
+sizeBtn("P", 0.6, 0)
+sizeBtn("M", 0.75, 0.256)
+sizeBtn("G", 1.0, 0.512)
+sizeBtn("XG", 1.25, 0.768)
+
+local secFine = createSection(pagePainel, "Ajuste Fino", 2)
+local fineCtrl = makeSliderWithInput(secFine, "Escala", 0.4, 1.5, uiState.scale, 1, 2)
+makeButton(secFine, "Aplicar e Centralizar", 2, function() setUIScale(fineCtrl.get(), true) end)
+
+local secActions = createSection(pagePainel, "Ações", 3)
+makeButton(secActions, "Centralizar na Tela", 1, function()
+	local vp = camera.ViewportSize
+	local w = menu.AbsoluteSize.X * uiState.scale
+	local h = menu.AbsoluteSize.Y * uiState.scale
+	TweenService:Create(menu, TweenInfo.new(0.2), { Position = UDim2.new(0, (vp.X - w) / 2, 0, (vp.Y - h) / 2) }):Play()
+end)
+
+local lockBtnMenu = makeButton(secActions, "Travar Arraste: OFF", 2, function()
+	uiState.menuLocked = not uiState.menuLocked
+	lockBtnMenu.Text = "Travar Arraste: " .. (uiState.menuLocked and "ON" or "OFF")
+end)
+
+local function doHideGameUI()
+	pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false) end)
+	hiddenGameGuis = {}
+	for _, gui in ipairs(playerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= "AntX" then
+			table.insert(hiddenGameGuis, {gui = gui, enabled = gui.Enabled, display = gui.DisplayOrder})
+			gui.Enabled = false
+		end
+	end
+end
+
+local function doShowGameUI()
+	pcall(function()
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, true)
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, true)
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true)
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, true)
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, true)
+	end)
+	for _, data in ipairs(hiddenGameGuis) do
+		if data.gui and data.gui.Parent then
+			data.gui.Enabled = data.enabled
+			data.gui.DisplayOrder = data.display
+		end
+	end
+	hiddenGameGuis = {}
+end
+
+makeButton(secActions, "Esconder GUI do Jogo", 3, doHideGameUI)
+makeButton(secActions, "Mostrar GUI do Jogo", 4, doShowGameUI)
+
+-- ====================== TEMAS ======================
+local THEMES = {
+	{ name = "Preto",  accent = Color3.fromRGB(30, 30, 30) },
+	{ name = "Branco", accent = Color3.fromRGB(220, 220, 220) },
+}
+local themeSwatches = {}
+
+local function applyTheme(theme)
+	C.tabActive = theme.accent
+	C.sliderFill = theme.accent
+	C.apply = Color3.new(theme.accent.R * 0.35, theme.accent.G * 0.35, theme.accent.B * 0.35)
+
+	for n, b in pairs(tabs) do
+		if pages[n].Visible then b.BackgroundColor3 = theme.accent end
+	end
+	for _, b in ipairs(themedButtons) do
+		b.BackgroundColor3 = C.apply
+	end
+
+	menuStroke.Color = Color3.new(theme.accent.R * 0.6, theme.accent.G * 0.6, theme.accent.B * 0.6)
+	toggleStroke.Color = menuStroke.Color
+
+	if wheelOuterStroke then wheelOuterStroke.Color = theme.accent end
+	if topMarkerStroke then topMarkerStroke.Color = theme.accent end
+
+	for _, btn in ipairs({acelBtn, reBtn, teleBtn}) do
+		if btn then
+			local s = btn:FindFirstChildOfClass("UIStroke")
+			if s then s.Color = theme.accent end
+		end
+	end
+
+	for i, sw in ipairs(themeSwatches) do
+		local s = sw:FindFirstChildOfClass("UIStroke")
+		if s then
+			s.Color = (THEMES[i] == theme) and Color3.fromRGB(255, 255, 255) or C.border
+			s.Thickness = (THEMES[i] == theme) and 2 or 1
+		end
+	end
+end
+
+local secTheme = createSection(pagePainel, "Tema", 4)
+local themeGrid = Instance.new("Frame")
+themeGrid.Size = UDim2.new(1, 0, 0, 0)
+themeGrid.AutomaticSize = Enum.AutomaticSize.Y
+themeGrid.BackgroundTransparency = 1
+themeGrid.LayoutOrder = 1
+themeGrid.ZIndex = 2
+themeGrid.Parent = secTheme
+
+local themeGridLayout = Instance.new("UIGridLayout")
+themeGridLayout.CellSize = UDim2.new(0, 100, 0, 32)
+themeGridLayout.CellPadding = UDim2.new(0, 8, 0, 6)
+themeGridLayout.Parent = themeGrid
+
+for i, theme in ipairs(THEMES) do
+	local sw = Instance.new("TextButton")
+	sw.BackgroundColor3 = theme.accent
+	sw.BackgroundTransparency = 0.2
+	sw.Text = theme.name
+	sw.Font = Enum.Font.GothamBold
+	sw.TextSize = 12
+	sw.TextColor3 = (theme.name == "Branco") and Color3.fromRGB(20, 20, 20) or Color3.fromRGB(235, 235, 235)
+	sw.ZIndex = 3
+	sw.Parent = themeGrid
+	uiCorner(sw, 6)
+	local s = Instance.new("UIStroke")
+	s.Color = C.border
+	s.Parent = sw
+	table.insert(themeSwatches, sw)
+	sw.MouseButton1Click:Connect(function() applyTheme(theme) end)
+end
+
+-- ====================== TECLADO ======================
+local connKB = UserInputService.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if not isPlayerInCar(currentCar) then return end
+	if input.KeyCode == Enum.KeyCode.W then
+		motorState.enabled = true
+		motorState.currentDir = "Frente"
+		aplicarMotor("Frente")
+	elseif input.KeyCode == Enum.KeyCode.S then
+		motorState.enabled = true
+		motorState.currentDir = "Re"
+		aplicarMotor("Re")
+	elseif input.KeyCode == Enum.KeyCode.A then
+		steerState.isA = true
+	elseif input.KeyCode == Enum.KeyCode.D then
+		steerState.isD = true
+	end
+end)
+table.insert(connections, connKB)
+
+local connKB2 = UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.W or input.KeyCode == Enum.KeyCode.S then
+		motorState.currentDir = "Parar"
+		aplicarMotor("Parar")
+	elseif input.KeyCode == Enum.KeyCode.A then
+		steerState.isA = false
+	elseif input.KeyCode == Enum.KeyCode.D then
+		steerState.isD = false
+	end
+end)
+table.insert(connections, connKB2)
+
+-- ====================== LOOP + FPS ======================
+local wasInCar = false
+local updateTick = 0
+local fpsCounter = 0
+local fpsTime = 0
+
+local connLoop = RunService.RenderStepped:Connect(function(dt)
+	fpsCounter = fpsCounter + 1
+	fpsTime = fpsTime + dt
+	if fpsTime >= 0.5 then
+		fpsLabel.Text = "fps: " .. math.floor(fpsCounter / fpsTime)
+		fpsCounter = 0
+		fpsTime = 0
+	end
+
+	updateTick = updateTick + dt
+	if updateTick >= 0.35 then
+		updateTick = 0
+		local found = findPlayerCar()
+		if found ~= currentCar then
+			currentCar = found
+			driftOriginals = { front = nil, rear = nil }
+			resetSteer()
+		end
+	end
+	if not currentCar then currentCar = findPlayerCar() end
+
+	local inCar = isPlayerInCar(currentCar)
+	if wasInCar and not inCar then
+		resetSteer()
+		aplicarMotor("Parar")
+		currentCar = nil
+	end
+	wasInCar = inCar
+
+	if not steerState.enabled or not currentCar then return end
+	if activeRotateInput then return end
+
+	local target = 0
+	if steerState.isA and not steerState.isD then target = -steerState.maxAngle
+	elseif steerState.isD and not steerState.isA then target = steerState.maxAngle end
+
+	if math.abs(steerState.currentSteer - target) > 0.001 then
+		local step = steerState.speed * dt
+		if steerState.currentSteer < target then
+			steerState.currentSteer = math.min(target, steerState.currentSteer + step)
+		else
+			steerState.currentSteer = math.max(target, steerState.currentSteer - step)
+		end
+		applySteerAngle(steerState.currentSteer)
+		wheelRotation = (steerState.currentSteer / steerState.maxAngle) * maxWheelRotation
+		updateWheelVisual()
+	elseif math.abs(steerState.currentSteer) > 0.002 then
+		local step = steerState.returnSpeed * dt
+		if steerState.currentSteer > 0 then
+			steerState.currentSteer = math.max(0, steerState.currentSteer - step)
+		else
+			steerState.currentSteer = math.min(0, steerState.currentSteer + step)
+		end
+		applySteerAngle(steerState.currentSteer)
+		wheelRotation = (steerState.currentSteer / steerState.maxAngle) * maxWheelRotation
+		updateWheelVisual()
+	end
+end)
+table.insert(connections, connLoop)
+
+-- ====================== ANIMAÇÃO MENU ======================
+local menuOpen, animating = false, false
+local baseScale = uiState.scale
+
+local function openMenu()
+	if animating then return end
+	animating = true
+	menu.Visible = true
+	uiScale.Scale = baseScale * 0.82
+	menu.BackgroundTransparency = 0.5
+	menuStroke.Transparency = 0.6
+	local t1 = TweenService:Create(uiScale, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = baseScale })
+	local t2 = TweenService:Create(menu, TweenInfo.new(0.25), { BackgroundTransparency = 0 })
+	local t3 = TweenService:Create(menuStroke, TweenInfo.new(0.25), { Transparency = 0 })
+	t1:Play(); t2:Play(); t3:Play()
+	t1.Completed:Connect(function() animating = false end)
+end
+
+local function closeMenu()
+	if animating then return end
+	animating = true
+	local t1 = TweenService:Create(uiScale, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = baseScale * 0.82 })
+	local t2 = TweenService:Create(menu, TweenInfo.new(0.18), { BackgroundTransparency = 0.5 })
+	local t3 = TweenService:Create(menuStroke, TweenInfo.new(0.18), { Transparency = 0.6 })
+	t1:Play(); t2:Play(); t3:Play()
+	t1.Completed:Connect(function()
+		menu.Visible = false
+		menu.BackgroundTransparency = 0
+		menuStroke.Transparency = 0
+		uiScale.Scale = baseScale
+		animating = false
+	end)
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+	menuOpen = not menuOpen
+	if menuOpen then
+		openMenu()
+	else
+		closeMenu()
+	end
+end)
+
+-- ====================== INIT ======================
+applyHudSettings()
+applyTheme(THEMES[1])
+
+task.defer(function()
+	task.wait(0.2)
+	local vp = camera.ViewportSize
+	local w = menu.AbsoluteSize.X * uiState.scale
+	local h = menu.AbsoluteSize.Y * uiState.scale
+	if w > 0 and h > 0 then
+		menu.Position = UDim2.new(0, (vp.X - w) / 2, 0, (vp.Y - h) / 2)
+	end
+end)
+
+player.CharacterAdded:Connect(function()
+	task.wait(0.4)
+	resetSteer()
+end)
+
+-- ============================================================
+-- ============ SISTEMA ONLINE (ADICIONADO - DriftX) ===========
+-- ============================================================
+local HttpService = game:GetService("HttpService")
+
+local FIREBASE_LIVE = "https://drift-x-3edf5-default-rtdb.firebaseio.com/driftx/live"
+local FIREBASE_LIKES = "https://drift-x-3edf5-default-rtdb.firebaseio.com/driftx/likes"
+local ONLINE_TIMEOUT = 240
+local FIXED_DURATION = 30 * 24 * 3600
+
+local publishCarName = ""
+local publishDisplayName = "" -- nome que a pessoa escolhe pra aparecer
+local thumbnailCache = {}
+local cachedFixed = {}
+local lastHttpError = ""
+
+local function hasHttpRequest()
+	return (syn and syn.request) or (http and http.request) or http_request or request
+end
+
+local function httpRequest(opts)
+	local req = hasHttpRequest()
+	if not req then
+		lastHttpError = "sem request"
+		return { StatusCode = 0, Body = "", Error = lastHttpError, Success = false }
+	end
+	local ok, r = pcall(req, opts)
+	if not ok then
+		lastHttpError = tostring(r)
+		return { StatusCode = 0, Body = "", Error = lastHttpError, Success = false }
+	end
+	if type(r) ~= "table" then
+		lastHttpError = "resposta invalida"
+		return { StatusCode = 0, Body = "", Error = lastHttpError, Success = false }
+	end
+	local code = r.StatusCode or r.Status or r.status_code or r.status or 0
+	local body = r.Body or r.body or ""
+	local success = r.Success == true or tonumber(code) == 200 or tonumber(code) == 201
+	if not success then
+		lastHttpError = "HTTP " .. tostring(code)
+	else
+		lastHttpError = ""
+	end
+	return { StatusCode = tonumber(code) or 0, Body = tostring(body), Success = success, Error = lastHttpError }
+end
+
+local function randomId(len)
+	local chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+	local s = ""
+	for i = 1, (len or 6) do
+		local n = math.random(1, #chars)
+		s = s .. chars:sub(n, n)
+	end
+	return s
+end
+
+local function formatDate(ts)
+	if not ts or ts == 0 then return "-" end
+	local ok, d = pcall(os.date, "%d/%m %H:%M", ts)
+	return ok and d or "-"
+end
+
+local function formatRemaining(sec)
+	if not sec or sec <= 0 then return "expirado" end
+	sec = math.floor(sec)
+	local d = math.floor(sec / 86400)
+	local h = math.floor((sec % 86400) / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if d > 0 then return string.format("%dd %dh", d, h)
+	elseif h > 0 then return string.format("%dh %dmin", h, m)
+	elseif m > 0 then return string.format("%dmin %ds", m, s)
+	else return string.format("%ds", s) end
+end
+
+-- pega os valores ATUAIS dos sliders que já existem no script original
+local function captureConfigSnapshot()
+	return {
+		friction = frictionCtrl.get(),
+		weight = weightCtrl.get(),
+		maxVel = velCtrl.get(),
+		maxTorque = torqueCtrl.get(),
+		maxAngle = angleCtrl.get(),
+		steerSpeed = speedCtrl.get(),
+	}
+end
+
+local sliderRefs = {}
+
+local function applyConfigFromRemote(cfg)
+	if not cfg then return end
+	if cfg.friction and sliderRefs.friction then sliderRefs.friction.set(cfg.friction) end
+	if cfg.weight and sliderRefs.weight then sliderRefs.weight.set(cfg.weight) end
+	if cfg.maxVel and sliderRefs.maxVel then sliderRefs.maxVel.set(cfg.maxVel) end
+	if cfg.maxTorque and sliderRefs.maxTorque then sliderRefs.maxTorque.set(cfg.maxTorque) end
+	if cfg.maxAngle and sliderRefs.maxAngle then sliderRefs.maxAngle.set(cfg.maxAngle) end
+	if cfg.steerSpeed and sliderRefs.steerSpeed then sliderRefs.steerSpeed.set(cfg.steerSpeed) end
+	-- aplica no carro também
+	if cfg.friction then
+		applyDrift("front", cfg.friction, cfg.weight or 1)
+		applyDrift("rear", cfg.friction, cfg.weight or 1)
+	end
+	if cfg.maxVel then motorState.maxVel = cfg.maxVel end
+	if cfg.maxTorque then motorState.maxTorque = cfg.maxTorque end
+	if cfg.maxAngle then steerState.maxAngle = cfg.maxAngle end
+	if cfg.steerSpeed then steerState.speed = cfg.steerSpeed end
+end
+
+-- nome que aparece: o escolhido na publicação; se vazio, o nick
+local function getDisplayName()
+	if publishDisplayName ~= "" then return publishDisplayName end
+	return player.DisplayName or player.Name
+end
+
+local function buildFixedData(carName, desc)
+	local id = tostring(player.UserId) .. "_" .. tostring(os.time()) .. "_" .. randomId(6)
+	return id, {
+		displayName = getDisplayName(),
+		userId = player.UserId,
+		carName = carName or "",
+		description = desc or "",
+		isFixed = true,
+		expiresAt = os.time() + FIXED_DURATION,
+		config = captureConfigSnapshot(),
+		jobId = game.JobId,
+		serverPlace = game.PlaceId,
+		timestamp = os.time(),
+		likes = 0,
+	}
+end
+
+local function buildOnlineData()
+	return {
+		displayName = getDisplayName(),
+		userId = player.UserId,
+		config = captureConfigSnapshot(),
+		jobId = game.JobId,
+		serverPlace = game.PlaceId,
+		timestamp = os.time(),
+		isFixed = false,
+	}
+end
+
+local function publishOnline()
+	task.spawn(function()
+		local data = buildOnlineData()
+		pcall(function()
+			httpRequest({ Url = FIREBASE_LIVE .. "/online_" .. tostring(player.UserId) .. ".json", Method = "PUT", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode(data) })
+		end)
+	end)
+end
+
+local function publishFixed(carName, desc)
+	local id, data = buildFixedData(carName, desc)
+	task.spawn(function()
+		pcall(function()
+			httpRequest({ Url = FIREBASE_LIVE .. "/" .. id .. ".json", Method = "PUT", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode(data) })
+		end)
+	end)
+	return id
+end
+
+local function deletePublishedId(id)
+	task.spawn(function()
+		pcall(function()
+			httpRequest({ Url = FIREBASE_LIVE .. "/" .. id .. ".json", Method = "DELETE" })
+		end)
+	end)
+end
+
+local function fetchLiveConfigs()
+	local r = httpRequest({ Url = FIREBASE_LIVE .. ".json", Method = "GET", Headers = { ["Content-Type"] = "application/json" } })
+	if not r or not r.Success then return nil, (r and r.Error) or lastHttpError end
+	local body = r.Body or ""
+	if body == "" or body == "null" then return nil, "sem dados" end
+	local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+	if not ok or type(data) ~= "table" then return nil, "JSON invalido" end
+	return data, nil
+end
+
+local function toggleLike(postId, currentLikes)
+	local myLikeKey = tostring(postId) .. "_" .. tostring(player.UserId)
+	local r = httpRequest({ Url = FIREBASE_LIKES .. "/" .. myLikeKey .. ".json", Method = "GET" })
+	local alreadyLiked = (r and r.Success and r.Body ~= "" and r.Body ~= "null")
+	if alreadyLiked then
+		httpRequest({ Url = FIREBASE_LIKES .. "/" .. myLikeKey .. ".json", Method = "DELETE" })
+		local newCount = math.max(0, (tonumber(currentLikes) or 0) - 1)
+		httpRequest({ Url = FIREBASE_LIVE .. "/" .. postId .. "/likes.json", Method = "PUT", Headers = { ["Content-Type"] = "application/json" }, Body = tostring(newCount) })
+		return newCount
+	else
+		httpRequest({ Url = FIREBASE_LIKES .. "/" .. myLikeKey .. ".json", Method = "PUT", Headers = { ["Content-Type"] = "application/json" }, Body = tostring(os.time()) })
+		local newCount = (tonumber(currentLikes) or 0) + 1
+		httpRequest({ Url = FIREBASE_LIVE .. "/" .. postId .. "/likes.json", Method = "PUT", Headers = { ["Content-Type"] = "application/json" }, Body = tostring(newCount) })
+		return newCount
+	end
+end
+
+local function fetchAvatarUrl(userId)
+	if thumbnailCache[userId] ~= nil then return thumbnailCache[userId] end
+	local url = "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" .. tostring(userId) .. "&size=150x150&format=Png&isCircular=true"
+	local r = httpRequest({ Url = url, Method = "GET" })
+	if r and r.Success and r.Body then
+		local ok, data = pcall(function() return HttpService:JSONDecode(r.Body) end)
+		if ok and data and data.data and data.data[1] and data.data[1].imageUrl then
+			thumbnailCache[userId] = data.data[1].imageUrl
+			return thumbnailCache[userId]
+		end
+	end
+	thumbnailCache[userId] = ""
+	return ""
+end
+
+-- salva referência pros sliders (pra copiar config funcionar)
+sliderRefs.friction = frictionCtrl
+sliderRefs.weight = weightCtrl
+sliderRefs.maxVel = velCtrl
+sliderRefs.maxTorque = torqueCtrl
+sliderRefs.maxAngle = angleCtrl
+sliderRefs.steerSpeed = speedCtrl
+
+-- ---- ABAS NOVAS ----
+local pagePublicar  = createTab("Publicar")
+local pageConfig    = createTab("Config")
+local pageJogadores = createTab("Jogadores")
+
+local refreshPublishList, refreshConfigList, refreshPlayersList
+
+-- ====================== ABA PUBLICAR ======================
+local secPub = createSection(pagePublicar, "Publicar Config (30 dias)", 1)
+
+local pubCarNameBox
+local pubDisplayNameBox
+local pubDescBox
+
+local function makePubBox(labelText, placeholder, order, boxH)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, (boxH or 26) + 16)
+	row.BackgroundTransparency = 1
+	row.LayoutOrder = order
+	row.Parent = secPub
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, 0, 0, 14)
+	lbl.Text = labelText
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 10
+	lbl.TextColor3 = C.dim
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, boxH or 26)
+	box.Position = UDim2.new(0, 0, 0, 16)
+	box.BackgroundColor3 = C.inputBg
+	box.BackgroundTransparency = 0.3
+	box.PlaceholderText = placeholder
+	box.PlaceholderColor3 = Color3.fromRGB(90, 90, 90)
+	box.Text = ""
+	box.Font = Enum.Font.GothamMedium
+	box.TextSize = 11
+	box.TextColor3 = C.text
+	box.ClearTextOnFocus = false
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.ZIndex = 3
+	box.Parent = row
+	uiCorner(box, 6)
+	uiStroke(box, C.border, 1)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 8)
+	pad.Parent = box
+	return box
+end
+
+pubCarNameBox = makePubBox("Nome do carro", "Ex: Skyline do Rick", 1)
+pubDisplayNameBox = makePubBox("Nome pra aparecer (nao revela seu nick)", "Ex: Config do Zé", 2)
+pubDescBox = makePubBox("Descrição (opcional)", "Ex: Config de drift suave...", 3, 40)
+pubDescBox.TextWrapped = true
+
+makeButton(secPub, "Publicar Agora", 4, function()
+	local nomeCarro = pubCarNameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+	if nomeCarro == "" then nomeCarro = "Config de " .. getDisplayName() end
+	publishCarName = nomeCarro
+	publishDisplayName = pubDisplayNameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+	publishFixed(publishCarName, pubDescBox.Text)
+	task.delay(1, function()
+		if refreshPublishList then refreshPublishList() end
+		if refreshConfigList then refreshConfigList() end
+	end)
+end)
+
+local secMyPub = createSection(pagePublicar, "Minhas Publicações", 2)
+local myPubFrame = Instance.new("Frame")
+myPubFrame.Size = UDim2.new(1, 0, 0, 0)
+myPubFrame.AutomaticSize = Enum.AutomaticSize.Y
+myPubFrame.BackgroundTransparency = 1
+myPubFrame.LayoutOrder = 1
+myPubFrame.Parent = secMyPub
+
+local myPubLayout = Instance.new("UIListLayout")
+myPubLayout.SortOrder = Enum.SortOrder.LayoutOrder
+myPubLayout.Padding = UDim.new(0, 6)
+myPubLayout.Parent = myPubFrame
+
+local function clearMyPub()
+	for _, child in ipairs(myPubFrame:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+end
+
+-- ====================== CARD DE PUBLICAÇÃO ======================
+local function makePostCard(parent, entry, showDelete)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, 110)
+	card.BackgroundColor3 = entry.isSelf and Color3.fromRGB(20, 40, 20) or C.inputBg
+	card.BackgroundTransparency = 0.3
+	card.Parent = parent
+	card.ZIndex = 2
+	uiCorner(card, 8)
+	local stroke = uiStroke(card, C.border, 1)
+	if entry.isSelf then stroke.Color = C.green end
+
+	local avatarFrame = Instance.new("Frame")
+	avatarFrame.Size = UDim2.new(0, 44, 0, 44)
+	avatarFrame.Position = UDim2.new(0, 8, 0, 8)
+	avatarFrame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+	avatarFrame.BorderSizePixel = 0
+	avatarFrame.Parent = card
+	uiCorner(avatarFrame, 22)
+	uiStroke(avatarFrame, C.border, 1)
+
+	local avatarImg = Instance.new("ImageLabel")
+	avatarImg.Size = UDim2.new(1, -4, 1, -4)
+	avatarImg.Position = UDim2.new(0, 2, 0, 2)
+	avatarImg.BackgroundTransparency = 1
+	avatarImg.Parent = avatarFrame
+	uiCorner(avatarImg, 22)
+
+	task.spawn(function()
+		local url = fetchAvatarUrl(entry.userId)
+		if url and url ~= "" and avatarImg and avatarImg.Parent then
+			avatarImg.Image = url
+		end
+	end)
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Size = UDim2.new(1, -160, 0, 14)
+	nameLbl.Position = UDim2.new(0, 60, 0, 8)
+	nameLbl.Text = entry.displayName or "?"
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 12
+	nameLbl.TextColor3 = C.text
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLbl.ZIndex = 3
+	nameLbl.Parent = card
+
+	local timeLbl = Instance.new("TextLabel")
+	timeLbl.BackgroundTransparency = 1
+	timeLbl.Size = UDim2.new(1, -160, 0, 12)
+	timeLbl.Position = UDim2.new(0, 60, 0, 24)
+	timeLbl.Text = formatDate(entry.timestamp) .. " | Expira: " .. formatRemaining(entry.remaining or 0)
+	timeLbl.Font = Enum.Font.Gotham
+	timeLbl.TextSize = 9
+	timeLbl.TextColor3 = C.dim
+	timeLbl.TextXAlignment = Enum.TextXAlignment.Left
+	timeLbl.ZIndex = 3
+	timeLbl.Parent = card
+
+	local carLbl = Instance.new("TextLabel")
+	carLbl.BackgroundTransparency = 1
+	carLbl.Size = UDim2.new(1, -20, 0, 14)
+	carLbl.Position = UDim2.new(0, 8, 0, 56)
+	carLbl.Text = "🚗 " .. (entry.carName or "-")
+	carLbl.Font = Enum.Font.GothamBold
+	carLbl.TextSize = 11
+	carLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+	carLbl.TextXAlignment = Enum.TextXAlignment.Left
+	carLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	carLbl.ZIndex = 3
+	carLbl.Parent = card
+
+	if entry.description and entry.description ~= "" then
+		local dLbl = Instance.new("TextLabel")
+		dLbl.BackgroundTransparency = 1
+		dLbl.Size = UDim2.new(1, -20, 0, 12)
+		dLbl.Position = UDim2.new(0, 8, 0, 72)
+		dLbl.Text = entry.description
+		dLbl.Font = Enum.Font.Gotham
+		dLbl.TextSize = 9
+		dLbl.TextColor3 = C.dim
+		dLbl.TextXAlignment = Enum.TextXAlignment.Left
+		dLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		dLbl.ZIndex = 3
+		dLbl.Parent = card
+	end
+
+	local likeBtn = Instance.new("TextButton")
+	likeBtn.Size = UDim2.new(0, 58, 0, 22)
+	likeBtn.Position = UDim2.new(1, -66, 0, 8)
+	likeBtn.BackgroundColor3 = C.apply
+	likeBtn.BackgroundTransparency = 0.35
+	likeBtn.Text = "❤️ " .. (entry.likes or 0)
+	likeBtn.Font = Enum.Font.GothamBold
+	likeBtn.TextSize = 10
+	likeBtn.TextColor3 = C.pink
+	likeBtn.ZIndex = 3
+	likeBtn.Parent = card
+	uiCorner(likeBtn, 5)
+	table.insert(themedButtons, likeBtn)
+
+	likeBtn.MouseButton1Click:Connect(function()
+		local newCount = toggleLike(entry.id, entry.likes or 0)
+		entry.likes = newCount
+		likeBtn.Text = "❤️ " .. newCount
+	end)
+
+	local copyBtn = Instance.new("TextButton")
+	copyBtn.Size = UDim2.new(0, 58, 0, 22)
+	copyBtn.Position = UDim2.new(1, -66, 0, 34)
+	copyBtn.BackgroundColor3 = C.green
+	copyBtn.BackgroundTransparency = 0.35
+	copyBtn.Text = "Copiar"
+	copyBtn.Font = Enum.Font.GothamBold
+	copyBtn.TextSize = 10
+	copyBtn.TextColor3 = C.text
+	copyBtn.ZIndex = 3
+	copyBtn.Parent = card
+	uiCorner(copyBtn, 5)
+
+	copyBtn.MouseButton1Click:Connect(function()
+		applyConfigFromRemote(entry.config)
+		copyBtn.Text = "OK!"
+		task.delay(1.5, function() copyBtn.Text = "Copiar" end)
+	end)
+
+	if showDelete then
+		local delBtn = Instance.new("TextButton")
+		delBtn.Size = UDim2.new(0, 58, 0, 22)
+		delBtn.Position = UDim2.new(1, -66, 0, 60)
+		delBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 30)
+		delBtn.BackgroundTransparency = 0.35
+		delBtn.Text = "Excluir"
+		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextSize = 10
+		delBtn.TextColor3 = C.text
+		delBtn.ZIndex = 3
+		delBtn.Parent = card
+		uiCorner(delBtn, 5)
+		delBtn.MouseButton1Click:Connect(function()
+			deletePublishedId(entry.id)
+			task.delay(0.6, function()
+				if refreshPublishList then refreshPublishList() end
+				if refreshConfigList then refreshConfigList() end
+			end)
+		end)
+	end
+
+	return card
+end
+
+refreshPublishList = function()
+	clearMyPub()
+	task.spawn(function()
+		local lives, err = fetchLiveConfigs()
+		task.defer(function()
+			clearMyPub()
+			if not lives then return end
+			local now = os.time()
+			for key, item in pairs(lives) do
+				if type(item) == "table" and item.isFixed == true and tonumber(item.userId) == player.UserId then
+					local remaining = (tonumber(item.expiresAt) or 0) - now
+					if remaining > 0 then
+						local entry = {
+							id = key,
+							displayName = tostring(item.displayName or "?"),
+							userId = item.userId,
+							carName = tostring(item.carName or "-"),
+							description = tostring(item.description or ""),
+							timestamp = tonumber(item.timestamp) or 0,
+							remaining = remaining,
+							likes = tonumber(item.likes) or 0,
+							config = item.config,
+							isSelf = true,
+						}
+						makePostCard(myPubFrame, entry, true)
+					end
+				end
+			end
+		end)
+	end)
+end
+
+-- ====================== ABA CONFIG ======================
+local secCfg = createSection(pageConfig, "Configs Publicadas", 1)
+
+local cfgStatus = Instance.new("TextLabel")
+cfgStatus.BackgroundTransparency = 1
+cfgStatus.Size = UDim2.new(1, 0, 0, 16)
+cfgStatus.Text = "Carregando..."
+cfgStatus.Font = Enum.Font.Gotham
+cfgStatus.TextSize = 11
+cfgStatus.TextColor3 = C.dim
+cfgStatus.TextXAlignment = Enum.TextXAlignment.Left
+cfgStatus.LayoutOrder = 1
+cfgStatus.Parent = secCfg
+
+makeButton(secCfg, "Atualizar Lista", 2, function()
+	if refreshConfigList then refreshConfigList() end
+end)
+
+local cfgListSection = createSection(pageConfig, "Publicações", 2)
+local cfgListFrame = Instance.new("Frame")
+cfgListFrame.Size = UDim2.new(1, 0, 0, 0)
+cfgListFrame.AutomaticSize = Enum.AutomaticSize.Y
+cfgListFrame.BackgroundTransparency = 1
+cfgListFrame.LayoutOrder = 1
+cfgListFrame.Parent = cfgListSection
+
+local cfgListLayout = Instance.new("UIListLayout")
+cfgListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+cfgListLayout.Padding = UDim.new(0, 8)
+cfgListLayout.Parent = cfgListFrame
+
+local function clearCfgList()
+	for _, child in ipairs(cfgListFrame:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+end
+
+refreshConfigList = function()
+	cfgStatus.Text = "Buscando..."
+	task.spawn(function()
+		local lives, err = fetchLiveConfigs()
+		task.defer(function()
+			clearCfgList()
+			if not lives then
+				cfgStatus.Text = "Erro: " .. tostring(err or "sem dados")
+				return
+			end
+			local now = os.time()
+			local count = 0
+			local entries = {}
+			for key, item in pairs(lives) do
+				if type(item) == "table" and item.isFixed == true then
+					local remaining = (tonumber(item.expiresAt) or 0) - now
+					if remaining > 0 then
+						table.insert(entries, {
+							id = key,
+							displayName = tostring(item.displayName or "?"),
+							userId = item.userId,
+							carName = tostring(item.carName or "-"),
+							description = tostring(item.description or ""),
+							timestamp = tonumber(item.timestamp) or 0,
+							remaining = remaining,
+							likes = tonumber(item.likes) or 0,
+							config = item.config,
+							isSelf = (tonumber(item.userId) == player.UserId),
+						})
+					end
+				end
+			end
+			table.sort(entries, function(a, b) return a.timestamp > b.timestamp end)
+			cfgStatus.Text = tostring(#entries) .. " publicação(ões)"
+			for _, entry in ipairs(entries) do
+				makePostCard(cfgListFrame, entry, false)
+				count = count + 1
+			end
+			if count == 0 then
+				local emptyLbl = Instance.new("TextLabel")
+				emptyLbl.Size = UDim2.new(1, 0, 0, 30)
+				emptyLbl.BackgroundTransparency = 1
+				emptyLbl.Text = "Nenhuma publicação ativa"
+				emptyLbl.Font = Enum.Font.Gotham
+				emptyLbl.TextSize = 11
+				emptyLbl.TextColor3 = C.dim
+				emptyLbl.LayoutOrder = 99
+				emptyLbl.ZIndex = 2
+				emptyLbl.Parent = cfgListFrame
+			end
+		end)
+	end)
+end
+
+-- ====================== ABA JOGADORES ======================
+local secOnline2 = createSection(pageJogadores, "Configs ao Vivo (online agora)", 1)
+
+local online2Status = Instance.new("TextLabel")
+online2Status.BackgroundTransparency = 1
+online2Status.Size = UDim2.new(1, 0, 0, 16)
+online2Status.Text = "Atualizando..."
+online2Status.Font = Enum.Font.Gotham
+online2Status.TextSize = 11
+online2Status.TextColor3 = C.dim
+online2Status.TextXAlignment = Enum.TextXAlignment.Left
+online2Status.LayoutOrder = 1
+online2Status.Parent = secOnline2
+
+makeButton(secOnline2, "Atualizar Agora", 2, function()
+	if refreshPlayersList then refreshPlayersList() end
+end)
+
+local onlineListFrame = Instance.new("Frame")
+onlineListFrame.Size = UDim2.new(1, 0, 0, 0)
+onlineListFrame.AutomaticSize = Enum.AutomaticSize.Y
+onlineListFrame.BackgroundTransparency = 1
+onlineListFrame.LayoutOrder = 1
+onlineListFrame.Parent = secOnline2
+
+local onlineListLayout = Instance.new("UIListLayout")
+onlineListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+onlineListLayout.Padding = UDim.new(0, 6)
+onlineListLayout.Parent = onlineListFrame
+
+local function clearOnlineList()
+	for _, child in ipairs(onlineListFrame:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+end
+
+refreshPlayersList = function()
+	online2Status.Text = "Atualizando..."
+	task.spawn(function()
+		publishOnline()
+		task.wait(0.3)
+		local lives, err = fetchLiveConfigs()
+		task.defer(function()
+			clearOnlineList()
+			if not lives then
+				online2Status.Text = "Erro: " .. tostring(err or "sem dados")
+				return
+			end
+			local now = os.time()
+			local count = 0
+			for _, item in pairs(lives) do
+				if type(item) == "table" and item.isFixed ~= true and item.userId then
+					local ts = tonumber(item.timestamp) or 0
+					local age = now - ts
+					if age <= ONLINE_TIMEOUT then
+						count = count + 1
+						local card = Instance.new("Frame")
+						card.Size = UDim2.new(1, 0, 0, 60)
+						card.BackgroundColor3 = (tonumber(item.userId) == player.UserId) and Color3.fromRGB(20, 40, 20) or C.inputBg
+						card.BackgroundTransparency = 0.3
+						card.LayoutOrder = count
+						card.ZIndex = 2
+						card.Parent = onlineListFrame
+						uiCorner(card, 8)
+						uiStroke(card, C.border, 1)
+
+						local nameLbl = Instance.new("TextLabel")
+						nameLbl.BackgroundTransparency = 1
+						nameLbl.Size = UDim2.new(1, -80, 0, 14)
+						nameLbl.Position = UDim2.new(0, 8, 0, 6)
+						nameLbl.Text = tostring(item.displayName or "?") .. " (" .. math.floor(age) .. "s atrás)"
+						nameLbl.Font = Enum.Font.GothamBold
+						nameLbl.TextSize = 11
+						nameLbl.TextColor3 = C.text
+						nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+						nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+						nameLbl.ZIndex = 3
+						nameLbl.Parent = card
+
+						local cfg = item.config
+						if type(cfg) ~= "table" then cfg = {} end
+						local cfgLbl = Instance.new("TextLabel")
+						cfgLbl.BackgroundTransparency = 1
+						cfgLbl.Size = UDim2.new(1, -80, 0, 12)
+						cfgLbl.Position = UDim2.new(0, 8, 0, 22)
+						cfgLbl.Text = string.format("F:%.3g W:%.3g V:%.4g T:%.5g A:%.3g S:%.3g",
+							cfg.friction or 0, cfg.weight or 0, cfg.maxVel or 0,
+							cfg.maxTorque or 0, cfg.maxAngle or 0, cfg.steerSpeed or 0)
+						cfgLbl.Font = Enum.Font.Gotham
+						cfgLbl.TextSize = 9
+						cfgLbl.TextColor3 = Color3.fromRGB(160, 200, 160)
+						cfgLbl.TextXAlignment = Enum.TextXAlignment.Left
+						cfgLbl.ZIndex = 3
+						cfgLbl.Parent = card
+
+						local copyBtn = Instance.new("TextButton")
+						copyBtn.Size = UDim2.new(0, 58, 0, 22)
+						copyBtn.Position = UDim2.new(1, -66, 0.5, -11)
+						copyBtn.BackgroundColor3 = C.green
+						copyBtn.BackgroundTransparency = 0.35
+						copyBtn.Text = "Copiar"
+						copyBtn.Font = Enum.Font.GothamBold
+						copyBtn.TextSize = 10
+						copyBtn.TextColor3 = C.text
+						copyBtn.ZIndex = 3
+						copyBtn.Parent = card
+						uiCorner(copyBtn, 5)
+
+						copyBtn.MouseButton1Click:Connect(function()
+							applyConfigFromRemote(cfg)
+							if not currentCar then currentCar = findPlayerCar() end
+							if currentCar then
+								applyDrift("front", cfg.friction or 0.3, cfg.weight or 1)
+								applyDrift("rear", cfg.friction or 0.3, cfg.weight or 1)
+							end
+							copyBtn.Text = "OK!"
+							task.delay(1.5, function() copyBtn.Text = "Copiar" end)
+						end)
+					end
+				end
+			end
+			online2Status.Text = tostring(count) .. " online agora"
+		end)
+	end)
+end
+
+-- auto refresh das abas online
+task.spawn(function()
+	task.wait(2)
+	while true do
+		task.wait(5)
+		if pages["Jogadores"] and pages["Jogadores"].Visible and refreshPlayersList then
+			refreshPlayersList()
+		end
+	end
+end)
+
+task.spawn(function()
+	task.wait(10)
+	while true do
+		task.wait(30)
+		if pages["Config"] and pages["Config"].Visible and refreshConfigList then
+			refreshConfigList()
+		end
+	end
+end)
+
+-- publica online periodicamente enquanto estiver no carro (reaproveita o loop original)
+task.spawn(function()
+	task.wait(3)
+	while true do
+		task.wait(25)
+		if currentCar and isPlayerInCar(currentCar) then
+			publishOnline()
+		end
+	end
+end)
+
+-- limpa publicações expiradas do próprio player
+task.spawn(function()
+	task.wait(2)
+	local r = httpRequest({ Url = FIREBASE_LIVE .. ".json", Method = "GET" })
+	if r and r.Success and r.Body and r.Body ~= "null" then
+		local ok, data = pcall(function() return HttpService:JSONDecode(r.Body) end)
+		if ok and type(data) == "table" then
+			for key, item in pairs(data) do
+				if type(item) == "table" and item.userId == player.UserId and item.isFixed == true then
+					if (tonumber(item.expiresAt) or 0) <= os.time() then
+						httpRequest({ Url = FIREBASE_LIVE .. "/" .. key .. ".json", Method = "DELETE" })
+					end
+				end
+			end
+		end
+	end
+end)
+
+print("[AntX v3.1 + Online] Carregado - publicar/config/jogadores com nome escolhido")
