@@ -28,11 +28,14 @@ local C = {
 	red = Color3.fromRGB(170, 30, 30),
 }
 
+local BTN_TRANS = 0.7
+local PEDAL_MAX_DRAG = 110
+
 local connections = {}
 local currentCar = nil
 local driftOriginals = { front = nil, rear = nil }
 
-local motorState = { enabled = false, maxVel = 100, maxTorque = 50000, currentDir = "Parar" }
+local motorState = { enabled = false, maxVel = 100, maxTorque = 50000, currentDir = "Parar", throttle = 0 }
 local steerState = {
 	enabled = true, maxAngle = 0.55, speed = 2.2, returnSpeed = 4.0,
 	currentSteer = 0, isA = false, isD = false,
@@ -40,8 +43,8 @@ local steerState = {
 
 local hudState = {
 	volante = { pos = UDim2.new(0.5, 0, 1, -210), size = 160, trans = 0, locked = false },
-	acel    = { pos = UDim2.new(0.5, 150, 1, -80),  size = 60,  trans = 0.3, locked = false },
-	re      = { pos = UDim2.new(0.5, -150, 1, -80), size = 60,  trans = 0.3, locked = false },
+	acel    = { pos = UDim2.new(0.5, 150, 1, -80),  size = 110, trans = 0.3, locked = false },
+	re      = { pos = UDim2.new(0.5, -150, 1, -80), size = 110, trans = 0.3, locked = false },
 	tele    = { pos = UDim2.new(1, -110, 0.5, -30), size = 60,  trans = 0.3, locked = false },
 }
 
@@ -69,7 +72,7 @@ local function parseNum(str)
 	return tonumber((tostring(str):gsub(",", ".")))
 end
 
-local function makeDraggable(frame, handle, isLockedFn)
+local function makeDraggable(frame, handle, isLockedFn, onMoved)
 	local dragging, dragStart, startPos = false, nil, nil
 	handle = handle or frame
 
@@ -88,6 +91,7 @@ local function makeDraggable(frame, handle, isLockedFn)
 		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
 			local d = input.Position - dragStart
 			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			if onMoved then onMoved(frame.Position) end
 		end
 	end)
 	table.insert(connections, conn)
@@ -190,13 +194,18 @@ local function obterConstraints()
 	return constraints
 end
 
-local function aplicarMotor(direcao)
+local function aplicarMotor(direcao, throttle)
 	if not motorState.enabled then return end
 	local constraints = obterConstraints()
 	if not constraints then return end
+	local nivel = throttle or 1
+	if nivel <= 0 then nivel = 0 end
 	local velocidadeAlvo = 0
-	if direcao == "Frente" then velocidadeAlvo = -math.abs(motorState.maxVel)
-	elseif direcao == "Re" then velocidadeAlvo = math.abs(motorState.maxVel) end
+	if direcao == "Frente" and nivel > 0 then
+		velocidadeAlvo = -math.abs(motorState.maxVel) * nivel
+	elseif direcao == "Re" and nivel > 0 then
+		velocidadeAlvo = math.abs(motorState.maxVel) * nivel
+	end
 	if direcao ~= "Parar" and not isPlayerInCar(currentCar) then velocidadeAlvo = 0 end
 	for _, motor in pairs(constraints:GetChildren()) do
 		if motor.Name == "Rodas" and (motor:IsA("CylindricalConstraint") or motor:IsA("HingeConstraint")) then
@@ -320,7 +329,7 @@ bgImage.Parent = menu
 local overlay = Instance.new("Frame")
 overlay.Size = UDim2.new(1, 0, 1, 0)
 overlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-overlay.BackgroundTransparency = 0.45
+overlay.BackgroundTransparency = 0.65
 overlay.BorderSizePixel = 0
 overlay.ZIndex = 1
 overlay.Parent = menu
@@ -332,7 +341,7 @@ uiScale.Parent = menu
 local titleBar = Instance.new("Frame")
 titleBar.Size = UDim2.new(1, 0, 0, 36)
 titleBar.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
-titleBar.BackgroundTransparency = 0.35
+titleBar.BackgroundTransparency = 0.7
 titleBar.ZIndex = 2
 titleBar.Parent = menu
 uiCorner(titleBar, 12)
@@ -341,7 +350,7 @@ local titleFix = Instance.new("Frame")
 titleFix.Size = UDim2.new(1, 0, 0.5, 0)
 titleFix.Position = UDim2.new(0, 0, 0.5, 0)
 titleFix.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
-titleFix.BackgroundTransparency = 0.35
+titleFix.BackgroundTransparency = 0.7
 titleFix.BorderSizePixel = 0
 titleFix.ZIndex = 2
 titleFix.Parent = titleBar
@@ -402,7 +411,7 @@ local function createTab(name)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(0, 84, 0, 28)
 	btn.BackgroundColor3 = C.tabInactive
-	btn.BackgroundTransparency = 0.35
+	btn.BackgroundTransparency = BTN_TRANS
 	btn.Text = name
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 11
@@ -510,7 +519,7 @@ local function makeButton(parent, text, order, callback)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 30)
 	btn.BackgroundColor3 = C.apply
-	btn.BackgroundTransparency = 0.35
+	btn.BackgroundTransparency = BTN_TRANS
 	btn.Text = text
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 12
@@ -689,20 +698,32 @@ makeButton(secSteer, "Aplicar Direção", 4, function()
 end)
 
 -- ====================== HUD ======================
-local wheelFrame, acelBtn, reBtn, teleBtn
-local wheelOuter, wheelRotation, maxWheelRotation = nil, 0, 120
-local wheelOuterStroke, topMarkerFrame, topMarkerStroke
+local acelPedal, rePedal, teleBtn
+local wheelFrame
+local wheelImage, maxWheelRotation = nil, 120
+local wheelRotation = 0
 
 local function updateWheelVisual()
-	if wheelOuter then wheelOuter.Rotation = wheelRotation end
+	if wheelImage then wheelImage.Rotation = wheelRotation end
 end
 
 local function applyHudSettings()
 	if wheelFrame then
 		wheelFrame.Position = hudState.volante.pos
 		wheelFrame.Size = UDim2.new(0, hudState.volante.size, 0, hudState.volante.size)
-		if wheelOuter then
-			wheelOuter.BackgroundTransparency = hudState.volante.trans
+		if wheelImage then
+			wheelImage.ImageTransparency = hudState.volante.trans
+		end
+	end
+	for _, pedal in ipairs({ acelPedal, rePedal }) do
+		if pedal then
+			local st = pedal.state
+			pedal.frame.Position = st.pos
+			pedal.frame.Size = UDim2.new(0, st.size * 0.6, 0, st.size)
+			pedal.frame.BackgroundTransparency = st.trans
+			pedal.stroke.Transparency = st.trans
+			pedal.fill.BackgroundTransparency = math.clamp(st.trans * 0.6, 0, 1)
+			pedal.label.TextTransparency = st.trans
 		end
 	end
 	local function applyBtn(btn, st)
@@ -714,11 +735,10 @@ local function applyHudSettings()
 		local s = btn:FindFirstChildOfClass("UIStroke")
 		if s then s.Transparency = st.trans end
 	end
-	applyBtn(acelBtn, hudState.acel)
-	applyBtn(reBtn, hudState.re)
 	applyBtn(teleBtn, hudState.tele)
 end
 
+-- ===== VOLANTE (imagem) =====
 wheelFrame = Instance.new("Frame")
 wheelFrame.Name = "SteeringWheel"
 wheelFrame.Size = UDim2.new(0, hudState.volante.size, 0, hudState.volante.size)
@@ -730,42 +750,17 @@ wheelFrame.ZIndex = 20
 wheelFrame.Active = true
 wheelFrame.Parent = sg
 
-wheelOuter = Instance.new("Frame")
-wheelOuter.Size = UDim2.new(1, 0, 1, 0)
-wheelOuter.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
-wheelOuter.BackgroundTransparency = hudState.volante.trans
-wheelOuter.BorderSizePixel = 0
-wheelOuter.Active = true
-wheelOuter.Parent = wheelFrame
-uiCorner(wheelOuter, 999)
-wheelOuterStroke = uiStroke(wheelOuter, Color3.fromRGB(90, 90, 90), 3)
-
-local wheelInnerRing = Instance.new("Frame")
-wheelInnerRing.Size = UDim2.new(0.80, 0, 0.80, 0)
-wheelInnerRing.Position = UDim2.new(0.10, 0, 0.10, 0)
-wheelInnerRing.BackgroundTransparency = 1
-wheelInnerRing.Parent = wheelOuter
-uiCorner(wheelInnerRing, 999)
-uiStroke(wheelInnerRing, Color3.fromRGB(65, 65, 65), 1)
-
-local wheelCenter = Instance.new("Frame")
-wheelCenter.Size = UDim2.new(0.34, 0, 0.34, 0)
-wheelCenter.Position = UDim2.new(0.33, 0, 0.33, 0)
-wheelCenter.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
-wheelCenter.BorderSizePixel = 0
-wheelCenter.Parent = wheelOuter
-uiCorner(wheelCenter, 999)
-uiStroke(wheelCenter, Color3.fromRGB(85, 85, 85), 2)
-
-topMarkerFrame = Instance.new("Frame")
-topMarkerFrame.Size = UDim2.new(0, 12, 0, 16)
-topMarkerFrame.Position = UDim2.new(0.5, -6, 0, -4)
-topMarkerFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-topMarkerFrame.BorderSizePixel = 0
-topMarkerFrame.ZIndex = 5
-topMarkerFrame.Parent = wheelOuter
-uiCorner(topMarkerFrame, 6)
-topMarkerStroke = uiStroke(topMarkerFrame, Color3.fromRGB(90, 90, 90), 2)
+wheelImage = Instance.new("ImageLabel")
+wheelImage.Name = "SteeringWheelImage"
+wheelImage.Size = UDim2.new(1, 0, 1, 0)
+wheelImage.Position = UDim2.new(0.5, 0, 0.5, 0)
+wheelImage.AnchorPoint = Vector2.new(0.5, 0.5)
+wheelImage.BackgroundTransparency = 1
+wheelImage.Image = "rbxassetid://113624340988603"
+wheelImage.ScaleType = Enum.ScaleType.Fit
+wheelImage.Active = true
+wheelImage.ZIndex = 20
+wheelImage.Parent = wheelFrame
 
 local function getAngleFromCenter(inputPos)
 	local absPos = wheelFrame.AbsolutePosition
@@ -790,7 +785,7 @@ local activeMoveInput = nil
 local startAngle, startRotation = 0, 0
 local moveStartPos, moveStartFramePos = nil, nil
 
-wheelOuter.InputBegan:Connect(function(input)
+wheelImage.InputBegan:Connect(function(input)
 	if not (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then return end
 	if activeRotateInput or activeMoveInput then return end
 	if isNearCenter(input.Position) then
@@ -838,6 +833,103 @@ local wheelEndConn = UserInputService.InputEnded:Connect(function(input)
 end)
 table.insert(connections, wheelEndConn)
 
+-- ====================== PEDAL (analogico + arrastavel pelo rotulo) ======================
+local function makePedal(name, labelText, state, fillColor, direcao)
+	local frame = Instance.new("Frame")
+	frame.Name = name
+	frame.AnchorPoint = Vector2.new(0.5, 1)
+	frame.Position = state.pos
+	frame.Size = UDim2.new(0, state.size * 0.6, 0, state.size)
+	frame.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+	frame.BackgroundTransparency = state.trans
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.ZIndex = 20
+	frame.Parent = sg
+	uiCorner(frame, 8)
+	local stroke = uiStroke(frame, Color3.fromRGB(90, 90, 90), 1.5)
+	stroke.Transparency = state.trans
+
+	local fill = Instance.new("Frame")
+	fill.Name = "Fill"
+	fill.AnchorPoint = Vector2.new(0.5, 1)
+	fill.Position = UDim2.new(0.5, 0, 1, -2)
+	fill.Size = UDim2.new(1, -4, 0, 0)
+	fill.BackgroundColor3 = fillColor
+	fill.BackgroundTransparency = state.trans * 0.6
+	fill.BorderSizePixel = 0
+	fill.ZIndex = 21
+	fill.Parent = frame
+	uiCorner(fill, 6)
+
+	local label = Instance.new("TextButton")
+	label.Name = "Handle"
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, 0, 0, 20)
+	label.Position = UDim2.new(0, 0, 0, 2)
+	label.Text = labelText
+	label.Font = Enum.Font.GothamBlack
+	label.TextSize = 12
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextTransparency = state.trans
+	label.AutoButtonColor = false
+	label.Active = true
+	label.ZIndex = 22
+	label.Parent = frame
+
+	local pedal = { frame = frame, fill = fill, label = label, stroke = stroke, state = state, direcao = direcao, throttle = 0 }
+
+	local activeInput = nil
+	local startY = 0
+
+	local function setThrottle(t)
+		t = math.clamp(t, 0, 1)
+		pedal.throttle = t
+		fill.Size = UDim2.new(1, -4, t, 0)
+		if t > 0 then
+			motorState.enabled = true
+			motorState.currentDir = direcao
+			aplicarMotor(direcao, t)
+		else
+			motorState.currentDir = "Parar"
+			aplicarMotor("Parar")
+		end
+	end
+
+	frame.InputBegan:Connect(function(input)
+		if not (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then return end
+		if activeInput then return end
+		activeInput = input
+		startY = input.Position.Y
+	end)
+
+	local conn = UserInputService.InputChanged:Connect(function(input)
+		if input ~= activeInput then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local dY = startY - input.Position.Y
+			setThrottle(dY / PEDAL_MAX_DRAG)
+		end
+	end)
+	table.insert(connections, conn)
+
+	local conn2 = UserInputService.InputEnded:Connect(function(input)
+		if input == activeInput then
+			activeInput = nil
+			setThrottle(0)
+		end
+	end)
+	table.insert(connections, conn2)
+
+	makeDraggable(frame, label, function() return state.locked end, function(newPos)
+		state.pos = newPos
+	end)
+
+	return pedal
+end
+
+acelPedal = makePedal("PedalAcel", "FRENTE", hudState.acel, Color3.fromRGB(0, 170, 60), "Frente")
+rePedal   = makePedal("PedalRe", "RÉ", hudState.re, Color3.fromRGB(200, 50, 50), "Re")
+
 local function buildHudControls(parentSec, labelTitle, state, order)
 	local sec = createSection(parentSec, labelTitle, order)
 	makeSliderWithInput(sec, "Posição X (0-1)", 0, 1, state.pos.X.Scale, 1, 2, function(v)
@@ -867,7 +959,7 @@ local secHudGeral = createSection(pageHud, "Geral", 1)
 local hudInfo = Instance.new("TextLabel")
 hudInfo.BackgroundTransparency = 1
 hudInfo.Size = UDim2.new(1, 0, 0, 40)
-hudInfo.Text = "Ajuste em tempo real. Quando travado o elemento não se move."
+hudInfo.Text = "Pedais: arraste o CORPO pra cima pra acelerar. Arraste pelo ROTULO (FRENTE/RÉ) pra mover o pedal."
 hudInfo.Font = Enum.Font.Gotham
 hudInfo.TextSize = 11
 hudInfo.TextColor3 = C.dim
@@ -895,7 +987,7 @@ local function makeLockRow(label, state, order)
 			btn.BackgroundTransparency = 0.65
 		else
 			btn.BackgroundColor3 = C.apply
-			btn.BackgroundTransparency = 0.35
+			btn.BackgroundTransparency = BTN_TRANS
 		end
 	end)
 end
@@ -905,11 +997,11 @@ makeLockRow("Ré", hudState.re, 3)
 makeLockRow("Teleporte", hudState.tele, 4)
 
 buildHudControls(pageHud, "Volante", hudState.volante, 3)
-buildHudControls(pageHud, "Acelerador", hudState.acel, 4)
-buildHudControls(pageHud, "Ré", hudState.re, 5)
+buildHudControls(pageHud, "Acelerador (Pedal)", hudState.acel, 4)
+buildHudControls(pageHud, "Ré (Pedal)", hudState.re, 5)
 buildHudControls(pageHud, "Teleporte", hudState.tele, 6)
 
--- ====================== BOTÕES HUD ======================
+-- ====================== BOTAO TP (HUD) ======================
 local function makeActionBtn(name, text, state, onPress, onRelease)
 	local btn = Instance.new("TextButton")
 	btn.Name = name
@@ -952,28 +1044,6 @@ local function makeActionBtn(name, text, state, onPress, onRelease)
 	makeDraggable(btn, btn, function() return state.locked end)
 	return btn
 end
-
-acelBtn = makeActionBtn("Acel", "^", hudState.acel, function()
-	if not currentCar then currentCar = findPlayerCar() end
-	if not isPlayerInCar(currentCar) then return end
-	motorState.enabled = true
-	motorState.currentDir = "Frente"
-	aplicarMotor("Frente")
-end, function()
-	motorState.currentDir = "Parar"
-	aplicarMotor("Parar")
-end)
-
-reBtn = makeActionBtn("Re", "v", hudState.re, function()
-	if not currentCar then currentCar = findPlayerCar() end
-	if not isPlayerInCar(currentCar) then return end
-	motorState.enabled = true
-	motorState.currentDir = "Re"
-	aplicarMotor("Re")
-end, function()
-	motorState.currentDir = "Parar"
-	aplicarMotor("Parar")
-end)
 
 teleBtn = makeActionBtn("Teleporte", "TP", hudState.tele, function()
 	local ok = doTeleport()
@@ -1080,7 +1150,7 @@ local function sizeBtn(text, scale, x)
 	b.Size = UDim2.new(0.23, 0, 1, 0)
 	b.Position = UDim2.new(x, 0, 0, 0)
 	b.BackgroundColor3 = C.apply
-	b.BackgroundTransparency = 0.35
+	b.BackgroundTransparency = BTN_TRANS
 	b.Text = text
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 11
@@ -1166,16 +1236,6 @@ local function applyTheme(theme)
 	menuStroke.Color = Color3.new(theme.accent.R * 0.6, theme.accent.G * 0.6, theme.accent.B * 0.6)
 	toggleStroke.Color = menuStroke.Color
 
-	if wheelOuterStroke then wheelOuterStroke.Color = theme.accent end
-	if topMarkerStroke then topMarkerStroke.Color = theme.accent end
-
-	for _, btn in ipairs({acelBtn, reBtn, teleBtn}) do
-		if btn then
-			local s = btn:FindFirstChildOfClass("UIStroke")
-			if s then s.Color = theme.accent end
-		end
-	end
-
 	for i, sw in ipairs(themeSwatches) do
 		local s = sw:FindFirstChildOfClass("UIStroke")
 		if s then
@@ -1224,11 +1284,11 @@ local connKB = UserInputService.InputBegan:Connect(function(input, gp)
 	if input.KeyCode == Enum.KeyCode.W then
 		motorState.enabled = true
 		motorState.currentDir = "Frente"
-		aplicarMotor("Frente")
+		aplicarMotor("Frente", 1)
 	elseif input.KeyCode == Enum.KeyCode.S then
 		motorState.enabled = true
 		motorState.currentDir = "Re"
-		aplicarMotor("Re")
+		aplicarMotor("Re", 1)
 	elseif input.KeyCode == Enum.KeyCode.A then
 		steerState.isA = true
 	elseif input.KeyCode == Enum.KeyCode.D then
@@ -1388,7 +1448,7 @@ local ONLINE_TIMEOUT = 240
 local FIXED_DURATION = 30 * 24 * 3600
 
 local publishCarName = ""
-local publishDisplayName = "" -- nome que a pessoa escolhe pra aparecer
+local publishDisplayName = ""
 local thumbnailCache = {}
 local cachedFixed = {}
 local lastHttpError = ""
@@ -1452,7 +1512,6 @@ local function formatRemaining(sec)
 	else return string.format("%ds", s) end
 end
 
--- pega os valores ATUAIS dos sliders que já existem no script original
 local function captureConfigSnapshot()
 	return {
 		friction = frictionCtrl.get(),
@@ -1474,7 +1533,6 @@ local function applyConfigFromRemote(cfg)
 	if cfg.maxTorque and sliderRefs.maxTorque then sliderRefs.maxTorque.set(cfg.maxTorque) end
 	if cfg.maxAngle and sliderRefs.maxAngle then sliderRefs.maxAngle.set(cfg.maxAngle) end
 	if cfg.steerSpeed and sliderRefs.steerSpeed then sliderRefs.steerSpeed.set(cfg.steerSpeed) end
-	-- aplica no carro também
 	if cfg.friction then
 		applyDrift("front", cfg.friction, cfg.weight or 1)
 		applyDrift("rear", cfg.friction, cfg.weight or 1)
@@ -1485,7 +1543,6 @@ local function applyConfigFromRemote(cfg)
 	if cfg.steerSpeed then steerState.speed = cfg.steerSpeed end
 end
 
--- nome que aparece: o escolhido na publicação; se vazio, o nick
 local function getDisplayName()
 	if publishDisplayName ~= "" then return publishDisplayName end
 	return player.DisplayName or player.Name
@@ -1589,7 +1646,6 @@ local function fetchAvatarUrl(userId)
 	return ""
 end
 
--- salva referência pros sliders (pra copiar config funcionar)
 sliderRefs.friction = frictionCtrl
 sliderRefs.weight = weightCtrl
 sliderRefs.maxVel = velCtrl
@@ -1597,7 +1653,6 @@ sliderRefs.maxTorque = torqueCtrl
 sliderRefs.maxAngle = angleCtrl
 sliderRefs.steerSpeed = speedCtrl
 
--- ---- ABAS NOVAS ----
 local pagePublicar  = createTab("Publicar")
 local pageConfig    = createTab("Config")
 local pageJogadores = createTab("Jogadores")
@@ -1780,7 +1835,7 @@ local function makePostCard(parent, entry, showDelete)
 	likeBtn.Size = UDim2.new(0, 58, 0, 22)
 	likeBtn.Position = UDim2.new(1, -66, 0, 8)
 	likeBtn.BackgroundColor3 = C.apply
-	likeBtn.BackgroundTransparency = 0.35
+	likeBtn.BackgroundTransparency = BTN_TRANS
 	likeBtn.Text = "❤️ " .. (entry.likes or 0)
 	likeBtn.Font = Enum.Font.GothamBold
 	likeBtn.TextSize = 10
@@ -1800,7 +1855,7 @@ local function makePostCard(parent, entry, showDelete)
 	copyBtn.Size = UDim2.new(0, 58, 0, 22)
 	copyBtn.Position = UDim2.new(1, -66, 0, 34)
 	copyBtn.BackgroundColor3 = C.green
-	copyBtn.BackgroundTransparency = 0.35
+	copyBtn.BackgroundTransparency = BTN_TRANS
 	copyBtn.Text = "Copiar"
 	copyBtn.Font = Enum.Font.GothamBold
 	copyBtn.TextSize = 10
@@ -1820,7 +1875,7 @@ local function makePostCard(parent, entry, showDelete)
 		delBtn.Size = UDim2.new(0, 58, 0, 22)
 		delBtn.Position = UDim2.new(1, -66, 0, 60)
 		delBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 30)
-		delBtn.BackgroundTransparency = 0.35
+		delBtn.BackgroundTransparency = BTN_TRANS
 		delBtn.Text = "Excluir"
 		delBtn.Font = Enum.Font.GothamBold
 		delBtn.TextSize = 10
@@ -2062,7 +2117,7 @@ refreshPlayersList = function()
 						copyBtn.Size = UDim2.new(0, 58, 0, 22)
 						copyBtn.Position = UDim2.new(1, -66, 0.5, -11)
 						copyBtn.BackgroundColor3 = C.green
-						copyBtn.BackgroundTransparency = 0.35
+						copyBtn.BackgroundTransparency = BTN_TRANS
 						copyBtn.Text = "Copiar"
 						copyBtn.Font = Enum.Font.GothamBold
 						copyBtn.TextSize = 10
@@ -2110,7 +2165,6 @@ task.spawn(function()
 	end
 end)
 
--- publica online periodicamente enquanto estiver no carro (reaproveita o loop original)
 task.spawn(function()
 	task.wait(3)
 	while true do
@@ -2121,7 +2175,6 @@ task.spawn(function()
 	end
 end)
 
--- limpa publicações expiradas do próprio player
 task.spawn(function()
 	task.wait(2)
 	local r = httpRequest({ Url = FIREBASE_LIVE .. ".json", Method = "GET" })
@@ -2139,4 +2192,4 @@ task.spawn(function()
 	end
 end)
 
-print("[AntX v3.1 + Online] Carregado - publicar/config/jogadores com nome escolhido")
+print("[AntX v3.1 + Online] Carregado - pedais limpos sem simbolo")
